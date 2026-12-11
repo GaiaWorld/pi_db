@@ -4,6 +4,22 @@
 
 ## 当前关键语义
 
+<a id="btree-file-upgrade"></a>
+
+### B 树表（B-tree table）的文件与升级
+
+B 树表（B-tree table）使用 `redb = "5.0"`。空目录可用于创建新库，既有的 `table.dat` 须为
+redb v3 格式。打开 v2 等旧格式文件会被拒绝，直接调用 `BtreeOrderedTable::new` 时会触发 `panic`。
+
+切换引擎版本前，先停止写入，退出占用文件的进程，并确认文件句柄（file handle）已释放。
+`KVDBManager::close()` 执行软关闭（soft close），后台收集任务（collector）仍可能持有表文件。
+升级前保存同一时点的完整数据库目录和根前导日志（WAL）。整库回退时恢复这份备份，回到
+升级前保存数据的时点。
+
+如果直接用 `pi_db::Binary` 声明 redb 表的键和值，依赖和特征（trait）导入应同步切换到
+redb 5 的 `Key` 和 `Value`。键使用合法的 BON 编码，按 BON 值比较。直接调用 redb 只读接口时，
+按使用的方法引入 `ReadableDatabase` 和 `ReadableTable`。
+
 ### 启动恢复
 
 `KVDBManagerBuilder::startup` 和 `startup_with_listener` 默认通过 `try_repair` 重放尚未最终
@@ -348,8 +364,10 @@ Key、非空 upsert、delete 占位及最终 offset；真实 WAL 落地、提交
 已经存在普通子事务，迭代器仍复用它以保留 read-your-own-write，此时该根已经选择普通协议，
 不能再切换为版本协议。
 
-Memory、Meta 和 LogOrdered 流持有创建时的 COW 根；Btree 流同时持有 overlay COW 根和
-redb 读事务。流正常耗尽、提前取消或 panic unwind 都会释放这些额外 owner。
+Memory、Meta 和 LogOrdered 流持有创建时的 COW 根；B 树表（B-tree table）的流同时持有
+overlay COW 根和 redb 读事务。流按调用方选择的方向推进，如果指定的起始键存在，也会交付该项。
+收到最后一项后，继续轮询（poll）直到返回 `None` 或丢弃流，以释放读事务，让表整理（compaction）
+继续。流提前取消或异常展开（unwind）也会释放所持资源。
 
 ### 根事务普通与 dirty 点读
 
@@ -575,7 +593,7 @@ Provider，也不重复启动全局时钟。数据库指标与运行时指标是
 `KVDBManager::ready_collect_table` 和 `collect_table` 是表存储维护入口，不属于事务 2PC，也不会
 追加根 WAL。缺表当前静默成功；Memory 的两个阶段都是 no-op；Meta/LogOrdered 的 ready 阶段
 会 split 各自表日志，collect 阶段会整理只读日志；Btree 的 ready 阶段为 no-op，collect 阶段
-执行 redb 持久化提交和 compact。Btree compact 最多总计尝试三次：任意一次成功立即返回，
+执行 redb 立即持久化提交和均衡整理（balanced compaction）。Btree 整理最多尝试三次，任意一次成功立即返回，
 只有前两次失败各同步等待一秒，第三次失败返回可恢复的 `Normal` 错误。LogWrite 当前不允许
 外部业务使用，本轮没有新增其动态测试。
 

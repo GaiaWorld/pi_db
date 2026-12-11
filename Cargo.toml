@@ -1,6 +1,6 @@
 [package]
 name = "pi_db"
-version = "0.19.18"
+version = "0.20.0"
 authors = ["vmos <vmosone007@gmail.com>"]
 edition = "2021"
 description = "Full cache based database，support transaction"
@@ -35,7 +35,7 @@ pi_bon = "0.3"
 pi_sinfo = "0.6"
 pi_ordmap = "0.5"
 pi_hash = "0.1"
-redb = "2.6"
+redb = "5.0"
 opentelemetry = { version = "0.33", optional = true }
 pi_logger = { version = "0.11", optional = true}
 lazy_static = "~1.5"
@@ -48,7 +48,9 @@ env_logger = "0.11"
 fastrand = "1.5"
 pi_time = "0.5"
 chrono = "0.4"
-opentelemetry_sdk = { version = "0.30", features = ["metrics", "testing"] }
+opentelemetry_sdk = { version = "0.33", features = ["metrics", "testing"] }
+# 仅生成真实的 v2 数据库，用于验证新版打开时拒绝旧文件。
+redb_v2 = { package = "redb", version = "2.6" }
 # indexmap 1.x 的 build.rs 在 -Zbuild-std 下无法探测 sysroot std；测试图显式统一该 feature。
 indexmap = { version = "1.9", features = ["std"] }
 
@@ -78,6 +80,10 @@ harness = false
 
 [[bench]]
 name = "root_wal_checkpoint_rotation"
+harness = false
+
+[[bench]]
+name = "btree_storage_paths"
 harness = false
 
 #[patch.crates-io]

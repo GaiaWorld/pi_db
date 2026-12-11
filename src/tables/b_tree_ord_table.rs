@@ -16,8 +16,8 @@
 //! 安全性。`query` 与 `dirty_query` 当前同义，事务安全方法和 `dirty_*` 方法混用不提供保证。
 //!
 //! 显式表整理先用 `collecting` 与后台 collector 互斥，再持有 redb 外层写锁执行 empty immediate
-//! commit 和 compact。compact 总计最多尝试三次，任意成功立即返回；前两次失败各同步等待一秒，
-//! 第三次失败返回可恢复的 Normal 错误。该维护路径不追加根 WAL，也不属于事务 2PC。
+//! commit 和均衡整理（balanced compaction）。整理最多尝试三次，任意成功立即返回。前两次失败各
+//! 同步等待一秒，第三次失败返回可恢复的 Normal 错误。该维护路径不追加根 WAL，也不属于事务 2PC。
 //!
 //! 当前 `len` 对活跃 overlay/tombstone 的统计语义尚未冻结，见
 //! `docs/REVIEW_FINDINGS.md#find-table-002`；调用方不得把它当作严格逻辑快照计数。
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use std::sync::{Arc,
                 atomic::{AtomicBool, AtomicUsize}};
 use std::io::{Error, Result as IOResult, ErrorKind};
-use std::ops::Deref;
+use std::ops::{Bound, Deref};
 use pi_async_rt::{rt::{AsyncRuntime,
                        multi_thread::MultiTaskRuntime},
                   lock::spin_lock::SpinLock};
@@ -53,7 +53,9 @@ use futures::{future::{FutureExt, BoxFuture},
               stream::{StreamExt, BoxStream}};
 use parking_lot::{Mutex, RwLock};
 use pi_async_file::file::create_dir;
-use redb::{Key, Value, ReadableTableMetadata, ReadableTable, Builder as TableBuilder, Database, TypeName, TableDefinition, ReadTransaction, WriteTransaction, ReadOnlyTable, Table, Range, Durability, DatabaseError, TableError};
+use redb::{Key, Value, ReadableDatabase, ReadableTableMetadata, ReadableTable, Builder as TableBuilder,
+           Database, TypeName, TableDefinition, ReadTransaction, WriteTransaction, ReadOnlyTable,
+           Table, Range, Cursor, CompactionMode, DatabaseError, TableError};
 use async_stream::stream;
 use dashmap::DashMap;
 use pi_guid::Guid;
@@ -327,7 +329,7 @@ impl<
                 },
                 Ok(transaction) => transaction,
             };
-            transaction.set_durability(Durability::Immediate);
+            // redb 写事务默认使用立即持久化（immediate durability），保留表的快速修复配置。
             transaction.set_quick_repair(table.0.enable_accelerated_repair); //设置redb写事务是否打开快速修复
             if let Err(e) = transaction.commit() {
                 //写事务持久化提交失败，则立即返回错误原因
@@ -343,7 +345,7 @@ impl<
             // 穿入重试窗口。该同步阻塞是既有维护边界，不得把等待改成跨 await 持锁。
             let now = Instant::now();
             match compact_with_bounded_retry(
-                || locked.compact(),
+                || locked.compact(CompactionMode::Balanced),
                 || thread::sleep(BTREE_COMPACT_RETRY_INTERVAL),
             ) {
                 Ok(_) => {
@@ -418,12 +420,21 @@ impl<
         Ok(value.map(|value| value.value()))
     }
 
-    /// 打开一个有序 Btree 表；同一路径已经打开或其它打开失败会 panic。
+    /// 打开一个有序 B 树表（B-tree table）。已有 `table.dat` 须使用 redb v3 文件格式。
+    ///
+    /// 跨版本交接前须退出持有该文件的进程，并确认文件句柄（file handle）已释放。
+    /// 管理器软关闭（soft close）后，后台收集任务（collector）仍可能持有表和文件。
+    /// 整库回退到 redb 2.6 时，恢复升级前同一时点的数据库目录及根前导日志（WAL）。
     ///
     /// `cache_size < 32 KiB` 会回退到 2 MiB 默认值；`waits_limit/wait_timeout` 控制 redb
     /// collector 的容量和定时触发。`enable_accelerated_repair` 传给每个 redb 写事务的
     /// `set_quick_repair`，用于降低未来修复成本，但可能降低正常提交吞吐。构造成功会启动一个
     /// 永久 collector task，调用方不能把最后一个外部句柄的 drop 当作显式 shutdown。
+    ///
+    /// # Panics
+    ///
+    /// 创建目录、创建或打开表文件失败时会 panic。同版持有者的独占文件锁（file lock）
+    /// 会拒绝再次打开。跨版本交接须遵守上述文件释放条件。
     pub async fn new<P: AsRef<Path>>(rt: MultiTaskRuntime<()>,
                                      path: P,
                                      name: Atom,
@@ -1214,7 +1225,8 @@ impl<
                     // 走表级 query_committed，由 query_with_version 映射为可恢复 Common 错误。
                     let redb_value = if let Ok(trans) = tr.0.table.0.inner.read().begin_read() {
                         if let Ok(inner_table) = trans.open_table(DEFAULT_TABLE_NAME) {
-                            match inner_table.get(&key) {
+                            let result = inner_table.get(&key);
+                            match result {
                                 Ok(Some(value)) => Some(Some(value.value())),
                                 Ok(None) => Some(None),
                                 Err(_) => None,
@@ -1325,7 +1337,8 @@ impl<
                         let inner_table = trans
                             .open_table(DEFAULT_TABLE_NAME)
                             .map_err(|e| ("open_table", format!("{:?}", e)))?;
-                        match inner_table.get(&key) {
+                        let result = inner_table.get(&key);
+                        match result {
                             Ok(Some(value)) => Ok(Some(value.value())),
                             Ok(None) => Ok(None),
                             Err(e) => Err(("get", format!("{:?}", e))),
@@ -1395,9 +1408,10 @@ impl<
                 }
                 return;
             };
-            let mut inner_transaction = InnerTransaction::OnlyRead(trans, transaction.0.table.name());
-            if let Some(mut iterator) = inner_transaction.values_by_read(&table, key, descending)
-            {
+            let inner_transaction = InnerTransaction::OnlyRead(trans, transaction.0.table.name());
+            // 在首次轮询（first poll）定位两个端点。游标（cursor）先于表和读事务释放。
+            let cursor = inner_transaction.values_by_read(&table, key, descending);
+            if let Some(mut cursor) = cursor {
                 let (min_size, _) = cache_iterator.size_hint();
                 let mut ignores = HashMap::with_capacity(min_size);
                 let mut cache_b = 2;
@@ -1418,10 +1432,10 @@ impl<
                             //获取关键字
                             if descending {
                                 //倒序
-                                iterator.next_back()
+                                cursor.prev().transpose()
                             } else {
                                 //顺序
-                                iterator.next()
+                                cursor.next().transpose()
                             }
                         },
                     };
@@ -1529,8 +1543,8 @@ impl<
                             }
                         },
                         _ => {
-                            // redb iterator item Err 当前也会落入此分支并静默截断。BoxStream item
-                            // 没有错误通道，处置策略尚未冻结，见 FIND-TABLE-003。
+                            // 游标（cursor）推进错误沿用此处的静默结束行为。缺失起点位于叶页
+                            // （leaf page）间时，首项前也可能触发推进错误。见 FIND-TABLE-003。
                             //迭代已结束
                             break;
                         },
@@ -1577,10 +1591,10 @@ impl<
                 }
                 return;
             };
-
-            let mut inner_transaction = InnerTransaction::OnlyRead(trans, transaction.0.table.name());
-            if let Some(mut iterator) = inner_transaction.values_by_read(&table, key, descending)
-            {
+            // 首次轮询（first poll）定位两端，游标（cursor）先于表和读事务释放。
+            let inner_transaction = InnerTransaction::OnlyRead(trans, transaction.0.table.name());
+            let cursor = inner_transaction.values_by_read(&table, key, descending);
+            if let Some(mut cursor) = cursor {
                 let (min_size, _) = cache_iterator.size_hint();
                 let mut ignores = HashMap::with_capacity(min_size);
                 let mut cache_b = 2;
@@ -1601,10 +1615,10 @@ impl<
                             //获取键值对
                             if descending {
                                 //倒序
-                                iterator.next_back()
+                                cursor.prev().transpose()
                             } else {
                                 //顺序
-                                iterator.next()
+                                cursor.next().transpose()
                             }
                         },
                     };
@@ -2381,7 +2395,8 @@ impl InnerTransaction {
         match self {
             InnerTransaction::OnlyRead(transaction, name) => {
                 if let Ok(table) = transaction.open_table(DEFAULT_TABLE_NAME) {
-                    match table.get(key) {
+                    let result = table.get(key);
+                    match result {
                         Err(e) => {
                             error!("Get inner transaction table value failed, table: {:?}, key: {:?}, reason: {:?}",
                                 name.as_str(),
@@ -2403,7 +2418,8 @@ impl InnerTransaction {
             },
             InnerTransaction::WriteConflict(transaction, name) => {
                 if let Ok(table) = transaction.open_table(DEFAULT_TABLE_NAME) {
-                    match table.get(key) {
+                    let result = table.get(key);
+                    match result {
                         Err(e) => {
                             error!("Get inner transaction table value failed, table: {:?}, key: {:?}, reason: {:?}",
                             name.as_str(),
@@ -2550,114 +2566,43 @@ impl InnerTransaction {
         }
     }
 
-    /// 从只读或冲突读事务取得有界/无界 redb 范围。
+    /// 为只读或冲突读事务定位单向范围读取（range scan）。
     ///
-    /// 起始 Key 对正序和倒序均为包含边界；创建失败记录日志并返回 `None`。返回 Range 借用
-    /// table 和事务，调用方必须让二者覆盖完整迭代生命周期。
+    /// REDB-5-RANGE-FAULT。先定位下界（lower bound），再定位上界（upper bound）。
+    /// redb 2.6 在返回范围前完成两端定位，任一端失败都会记录错误且不交付条目。
+    /// 起始键（key）在两个方向均包含，另一端无界。两端成功后只保留推进方向的
+    /// 游标（cursor），相邻页读取错误仍由取项阶段处理。游标借用表与读事务。
     pub(crate) fn values_by_read<'a>(&'a self,
                                      table: &'a ReadOnlyTable<Binary, Binary>,
                                      key: Option<Binary>,
                                      descending: bool)
-        -> Option<Range<'a, Binary, Binary>>
+        -> Option<Cursor<'a, Binary, Binary>>
     {
-        if let Some(key) = key {
-            //指定了关键字
-            match self {
-                InnerTransaction::OnlyRead(_transaction, name) => {
-                    let iterator = match if descending {
-                        //倒序
-                        table.range(..=key.clone())
-                    } else {
-                        //顺序
-                        table.range(key.clone()..)
-                    } {
-                        Err(e) => {
-                            error!("Take inner transaction table iterator failed, table: {:?}, key: {:?}, descending: {:?}, reason: {:?}",
-                                name.as_str(),
-                                key,
-                                descending,
-                                e);
-                            return None;
-                        },
-                        Ok(iterator) => {
-                            iterator
-                        },
-                    };
-
-                    Some(iterator)
-                },
-                InnerTransaction::WriteConflict(_transaction, name) => {
-                    let iterator = match if descending {
-                        //倒序
-                        table.range(..=key.clone())
-                    } else {
-                        //顺序
-                        table.range(key.clone()..)
-                    } {
-                        Err(e) => {
-                            error!("Take inner transaction table iterator failed, table: {:?}, key: {:?}, descending: {:?}, reason: {:?}",
-                                name.as_str(),
-                                key,
-                                descending,
-                                e);
-                            return None;
-                        },
-                        Ok(iterator) => {
-                            iterator
-                        },
-                    };
-
-                    Some(iterator)
-                },
-                InnerTransaction::Writable(_, _) => {
-                    None
-                },
-                InnerTransaction::Repair(_trans, _name) => {
-                    //修复事务不允许迭代
-                    None
-                },
-            }
+        let name = match self {
+            InnerTransaction::OnlyRead(_, name) | InnerTransaction::WriteConflict(_, name) => name,
+            InnerTransaction::Writable(_, _) | InnerTransaction::Repair(_, _) => return None,
+        };
+        let start = key.as_ref().map_or(Bound::Unbounded, Bound::Included);
+        let (lower, upper) = if descending {
+            (Bound::Unbounded, start)
         } else {
-            //未指定关键字
-            match self {
-                InnerTransaction::OnlyRead(_transaction, name) => {
-                    let iterator = match table.iter() {
-                        Err(e) => {
-                            error!("Take inner transaction table iterator failed, table: {:?}, key: None, reason: {:?}",
-                                name.as_str(),
-                                e);
-                            return None;
-                        },
-                        Ok(iterator) => {
-                            iterator
-                        },
-                    };
-
-                    Some(iterator)
-                },
-                InnerTransaction::WriteConflict(_transaction, name) => {
-                    let iterator = match table.iter() {
-                        Err(e) => {
-                            error!("Take inner transaction table iterator failed, table: {:?}, key: None, reason: {:?}",
-                                name.as_str(),
-                                e);
-                            return None;
-                        },
-                        Ok(iterator) => {
-                            iterator
-                        },
-                    };
-
-                    Some(iterator)
-                },
-                InnerTransaction::Writable(_, _) => {
-                    None
-                },
-                InnerTransaction::Repair(_trans, _name) => {
-                    //修复事务不允许迭代
-                    None
-                },
-            }
+            (start, Bound::Unbounded)
+        };
+        let cursor = table.lower_bound(lower).and_then(|front| {
+            table.upper_bound(upper).map(|back| if descending { back } else { front })
+        });
+        match cursor {
+            Ok(cursor) => Some(cursor),
+            Err(e) => {
+                if let Some(key) = key {
+                    error!("Take inner transaction table iterator failed, table: {:?}, key: {:?}, descending: {:?}, reason: {:?}",
+                           name.as_str(), key, descending, e);
+                } else {
+                    error!("Take inner transaction table iterator failed, table: {:?}, key: None, reason: {:?}",
+                           name.as_str(), e);
+                }
+                None
+            },
         }
     }
 
@@ -3145,7 +3090,7 @@ mod iterator_read_transaction_tests {
     }
 
     fn assert_read_transaction_active(table: &TestTable, label: &str) {
-        let error = match table.0.inner.write().compact() {
+        let error = match table.0.inner.write().compact(CompactionMode::Balanced) {
             Ok(_) => panic!("{label}: compact unexpectedly ignored active read"),
             Err(error) => error,
         };
@@ -3160,7 +3105,7 @@ mod iterator_read_transaction_tests {
             .0
             .inner
             .write()
-            .compact()
+            .compact(CompactionMode::Balanced)
             .unwrap_or_else(|error| panic!("{label}: read transaction remained active: {error:?}"));
     }
 
@@ -3320,6 +3265,17 @@ mod iterator_read_transaction_tests {
         assert!(btree_baseline_state_equal(None, None));
         assert!(!btree_baseline_state_equal(Some(&disk_value), None));
 
+        // 两个低层只读分支都必须在表析构前复制值，关闭读事务后所得 Binary 继续有效。
+        let read = table.0.inner.read().begin_read().expect("ordinary read must start");
+        let conflict = table.0.inner.read().begin_read().expect("conflict snapshot must start");
+        for inner in [InnerTransaction::OnlyRead(read, table.name()),
+                      InnerTransaction::WriteConflict(conflict, table.name())] {
+            let owned = inner.query(&disk_key);
+            assert!(inner.query(&missing_key).is_none());
+            inner.close().expect("inner point queries must release their table and guard");
+            assert_binary(owned, Some(&disk_value), "low-level read must own its result bytes");
+        }
+
         let transaction = table.transaction(Atom::from("Btree local baseline source"),
                                             true,
                                             true,
@@ -3350,6 +3306,137 @@ mod iterator_read_transaction_tests {
                               .expect("blind Btree baseline must exist")
                               .baseline,
                          BtreeKeyBaseline::OverlayMissing));
+    }
+
+    /// 同一物理文件正在写者实例下打开时，第二次生产打开须退回 `None`，原实例仍能读取。
+    #[test]
+    fn test_btree_second_open_respects_exclusive_database_file() {
+        let root = TempRoot::new();
+        let table = build_table(&root);
+        let key = bon_usize(11);
+        let value = bon_usize(21);
+        seed_redb(&table, &[(key.clone(), value.clone())]);
+
+        let duplicate = block_on(TestTable::try_new(table.0.rt.clone(),
+                                                   root.path(),
+                                                   table.name(),
+                                                   DEFAULT_CACHE_SIZE,
+                                                   false,
+                                                   1024 * 1024,
+                                                   60_000,
+                                                   false,
+                                                   None));
+        assert!(duplicate.is_none(), "a second instance must not share the live Btree file");
+        assert_binary(table.query_committed(&key).expect("the first instance must remain readable"),
+                      Some(&value), "the first instance must retain its stored value");
+
+        let path = table.path().expect("Btree file must exist").to_path_buf();
+        drop(table);
+        let reopened = Database::open(path).expect("the original instance must release its file lock");
+        let read = reopened.begin_read().expect("the reopened Btree must allow reads");
+        let disk = read.open_table(DEFAULT_TABLE_NAME).expect("the reopened Btree table must exist");
+        let stored = disk.get(&key).expect("the stored key must be readable");
+        assert_binary(stored.map(|guard| guard.value()), Some(&value), "the reopened file must retain its value");
+    }
+
+    /// 生产打开入口拒绝已经提交的 v2 文件，文件字节在失败后仍须完整。
+    #[test]
+    fn test_btree_open_rejects_v2_file_without_modifying_it() {
+        let root = TempRoot::new();
+        let path = root.path().join(DEFAULT_TABLE_FILE_NAME);
+        let legacy = redb_v2::Database::create(&path).expect("create a legacy v2 database");
+        let write = legacy.begin_write().expect("begin a v2 write transaction");
+        let definition = redb_v2::TableDefinition::<&[u8], &[u8]>::new("$default");
+        let (key, value) = (bon_usize(5), bon_usize(11));
+        {
+            let mut disk = write.open_table(definition).expect("open the v2 table");
+            disk.insert(key.as_ref(), value.as_ref()).expect("write real v2 data");
+        }
+        write.commit().expect("commit real v2 data");
+        drop(legacy);
+        let original = fs::read(&path).expect("capture the closed legacy file");
+
+        let rt = MultiTaskRuntimeBuilder::default().init_worker_size(2).build();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(TestTable::try_new(rt,
+                                        root.path(),
+                                        Atom::from("legacy Btree format"),
+                                        DEFAULT_CACHE_SIZE,
+                                        false,
+                                        1024 * 1024,
+                                        60_000,
+                                        false,
+                                        None))
+        }));
+        let Err(error) = result else {
+            panic!("a populated v2 file must not open as a redb 5 table");
+        };
+        let reason = error.downcast_ref::<String>().expect("open must report its redb error");
+        assert!(reason.contains("UpgradeRequired(2)"), "unexpected error: {reason}");
+        assert_eq!(fs::read(&path).expect("legacy file must still exist"), original);
+    }
+
+    /// 实际 redb 表类型不匹配时，版本化点读须返回错误，普通点读和删除须保留各自的降级合同。
+    ///
+    /// 错误表定义仅用于验证适配层的错误分类。调用真实读、删和迭代入口后，检查基线、墓碑
+    /// 及底层表内数据，避免把无法判定的磁盘旧值当作已确认缺席。
+    #[test]
+    fn test_btree_read_error_projection_keeps_overlay_and_baseline_contract() {
+        const WRONG_TYPE: TableDefinition<u64, u64> = TableDefinition::new("$default");
+
+        let root = TempRoot::new();
+        let table = build_table(&root);
+        let write = table.0.inner.read().begin_write().expect("fixture write must start");
+        {
+            let mut wrong = write.open_table(WRONG_TYPE).expect("fixture schema must open");
+            wrong.insert(1, 17).expect("fixture row must be written");
+        }
+        write.commit().expect("fixture schema must be committed");
+
+        let read_key = bon_usize(1);
+        let delete_key = bon_usize(2);
+        let overlay_key = bon_usize(3);
+        let overlay_value = bon_usize(19);
+        let error = table.query_committed(&read_key)
+            .expect_err("type mismatch must not be treated as an empty table");
+        assert_eq!(error.kind(), ErrorKind::Other);
+        let reason = error.to_string();
+        assert!(reason.contains("stage: open_table") && reason.contains("TableTypeMismatch"),
+                "read must preserve the redb failure stage and reason: {reason}");
+
+        let transaction = table.transaction(Atom::from("Btree local type mismatch"),
+                                            true,
+                                            false,
+                                            500,
+                                            500);
+        assert_binary(block_on(transaction.query(read_key.clone())),
+                      None, "ordinary query has no redb error channel");
+        assert_binary(block_on(transaction.delete(delete_key.clone()))
+                          .expect("delete must retain its recoverable degradation"),
+                      None, "delete cannot establish a disk old value");
+        assert!(matches!(transaction.0.cache_mut.lock().get(&delete_key), Some(None)));
+        assert!(transaction.0.cache_ref.lock().get(&delete_key).is_none());
+        {
+            let states = transaction.0.key_states.lock();
+            let read = states.get(&read_key).expect("ordinary read must record its baseline");
+            assert!(matches!(read.action, KVActionLog::Read));
+            assert!(matches!(read.baseline, BtreeKeyBaseline::OverlayMissing));
+            let delete = states.get(&delete_key).expect("delete must record its action");
+            assert!(matches!(delete.action, KVActionLog::Write(None)));
+            assert!(matches!(delete.baseline, BtreeKeyBaseline::OverlayMissing));
+        }
+
+        block_on(transaction.upsert(overlay_key.clone(), overlay_value.clone()))
+            .expect("local overlay must accept a write");
+        let values = block_on(transaction.values(Some(overlay_key.clone()), true).collect::<Vec<_>>());
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].0.as_ref(), overlay_key.as_ref());
+        assert_eq!(values[0].1.as_ref(), overlay_value.as_ref());
+
+        let read = table.0.inner.read().begin_read().expect("fixture read must still start");
+        let wrong = read.open_table(WRONG_TYPE).expect("fixture schema must be intact");
+        assert_eq!(wrong.len().expect("fixture row count"), 1);
+        assert_eq!(wrong.get(1).expect("fixture row must be readable").unwrap().value(), 17);
     }
 
     /// prepare 只编码最终写并转移 KeyState；同 Key prepared 冲突必须原子拒绝并可 rollback。
@@ -3486,13 +3573,36 @@ mod iterator_read_transaction_tests {
         let down_to_two = block_on(transaction.keys(Some(key2.clone()), true).collect::<Vec<_>>());
         assert_eq!(down_to_two, vec![key2.clone(), key1.clone(), key0.clone()]);
 
-        let values = block_on(transaction.values(None, false).collect::<Vec<_>>());
-        assert_eq!(values,
-                   vec![(key0, value0),
-                        (key1, value1),
-                        (key2, value2),
-                        (key3, value3),
-                        (key6, value6)]);
+        let model = [(0, key0, value0), (1, key1, value1), (2, key2, value2),
+                     (3, key3, value3), (6, key6, value6)];
+        // 2/3 是覆盖和只在缓存中的键，4 是墓碑，5 缺席，6 只在 redb。
+        // 用独立的整数顺序算出边界两侧的全集，再逐项比较实际返回的 BON 字节。
+        for bound in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)] {
+            for descending in [false, true] {
+                let mut expected: Vec<_> = model.iter().filter(|(index, _, _)| {
+                    match bound {
+                        Some(start) if descending => *index <= start,
+                        Some(start) => *index >= start,
+                        None => true,
+                    }
+                }).collect();
+                if descending {
+                    expected.reverse();
+                }
+                let start = bound.map(bon_usize);
+                let values = block_on(transaction.values(start.clone(), descending).collect::<Vec<_>>());
+                let keys = block_on(transaction.keys(start, descending).collect::<Vec<_>>());
+                assert_eq!(values.len(), expected.len(), "values at {bound:?}, descending={descending}");
+                assert_eq!(keys.len(), expected.len(), "keys at {bound:?}, descending={descending}");
+                for ((key, (value_key, value)), (_, expected_key, expected_value)) in
+                    keys.iter().zip(&values).zip(expected)
+                {
+                    assert_eq!(key.as_ref(), expected_key.as_ref());
+                    assert_eq!(value_key.as_ref(), expected_key.as_ref());
+                    assert_eq!(value.as_ref(), expected_value.as_ref());
+                }
+            }
+        }
     }
 
     /// repair 必须发布最终 overlay 并登记 Ordinary prepared；cache cleanup 只删除匹配 TID。
@@ -3688,34 +3798,266 @@ mod iterator_read_transaction_tests {
         drop(root);
     }
 
-    /// 0 poll、部分消费和正常耗尽均必须解除 redb 活动读事务门禁。
+    /// 整理含小值、跨页值和已删除记录的真实文件后，重开读取应保留逐项字节和 BON 顺序。
+    #[test]
+    fn test_btree_collect_preserves_mixed_page_values_after_reopen() {
+        let root = TempRoot::new();
+        let table = build_table(&root);
+        let mut expected = Vec::new();
+        for index in 0..72 {
+            let payload = format!("{index:03}").repeat([13, 1_365, 5_721][index % 3]);
+            let mut buffer = WriteBuffer::new();
+            payload.encode(&mut buffer);
+            expected.push((bon_usize(index), Binary::new(buffer.bytes)));
+        }
+        seed_redb(&table, &expected);
+        let write = table.0.inner.read().begin_write().expect("mixed values delete must start");
+        {
+            let mut disk = write.open_table(DEFAULT_TABLE_NAME).expect("mixed values table must open");
+            for (index, (key, expected_value)) in expected.iter().enumerate() {
+                if index % 4 == 0 {
+                    let removed = disk.remove(key).expect("mixed values delete must succeed");
+                    assert_binary(removed.map(|guard| guard.value()),
+                                  Some(expected_value), "mixed values delete must return the original bytes");
+                }
+            }
+        }
+        write.commit().expect("mixed values delete must commit");
+        let expected: Vec<_> = expected.into_iter().enumerate()
+            .filter_map(|(index, entry)| if index % 4 == 0 { None } else { Some(entry) })
+            .collect();
+
+        block_on(table.collect()).expect("maintenance must accept the populated file");
+        let path = table.path().expect("Btree file must exist").to_path_buf();
+        drop(table);
+        let reopened = Database::open(path).expect("compacted Btree file must reopen");
+        let read = reopened.begin_read().expect("reading the compacted Btree file must start");
+        let disk = read.open_table(DEFAULT_TABLE_NAME).expect("compacted Btree table must open");
+        let mut rows = disk.iter().expect("compacted Btree table must be iterable");
+        for (expected_key, expected_value) in &expected {
+            let (key, value) = rows.next().expect("compacted Btree lost a row")
+                .expect("compacted Btree row must be readable");
+            assert_eq!(key.value().as_ref(), expected_key.as_ref());
+            assert_eq!(value.value().as_ref(), expected_value.as_ref());
+        }
+        assert!(rows.next().is_none(), "compacted Btree contained an unexpected extra row");
+    }
+
+    /// 有界磁盘范围在未 poll、取首项后丢弃和耗尽时均须释放 redb 读事务。
     #[test]
     fn test_btree_stream_releases_redb_read_transaction_at_every_exit() {
         let root = TempRoot::new();
         let table = build_table(&root);
-        let transaction = table.transaction(Atom::from("read guard owner"), true, false, 5_000, 5_000);
-        block_on(transaction.upsert(bon_usize(1), bon_usize(11)))
-            .expect("overlay setup must succeed");
+        let transaction = table.transaction(Atom::from("read guard owner"), false, false, 5_000, 5_000);
+        let key1 = bon_usize(1);
+        let key2 = bon_usize(2);
+        let value1 = bon_usize(11);
+        let value2 = bon_usize(22);
+        seed_redb(&table, &[(key1.clone(), value1.clone()), (key2.clone(), value2.clone())]);
 
-        let stream = transaction.keys(None, false);
-        assert_read_transaction_active(&table, "zero-poll stream");
-        drop(stream);
-        assert_read_transaction_released(&table, "zero-poll drop");
+        for descending in [false, true] {
+            let (start, expected_key, expected_value) = if descending {
+                (&key2, &key2, &value2)
+            } else {
+                (&key1, &key1, &value1)
+            };
+            let stream = transaction.values(Some(start.clone()), descending);
+            assert_read_transaction_active(&table, "zero-poll disk range");
+            drop(stream);
+            assert_read_transaction_released(&table, "zero-poll drop");
 
-        let mut stream = transaction.keys(None, false);
-        assert_eq!(block_on(stream.next()), Some(bon_usize(1)));
-        assert_read_transaction_active(&table, "partially consumed stream");
-        drop(stream);
-        assert_read_transaction_released(&table, "partial drop");
+            let mut stream = transaction.values(Some(start.clone()), descending);
+            let (key, value) = block_on(stream.next()).expect("disk range must yield its boundary");
+            assert_read_transaction_active(&table, "partially consumed disk range");
+            drop(stream);
+            assert_read_transaction_released(&table, "partial drop");
+            // 流与磁盘页资源已释放，这两个值应继续拥有自己的字节。
+            assert_eq!(key.as_ref(), expected_key.as_ref());
+            assert_eq!(value.as_ref(), expected_value.as_ref());
 
-        let mut stream = transaction.keys(None, false);
-        assert_eq!(block_on(stream.next()), Some(bon_usize(1)));
-        assert_eq!(block_on(stream.next()), None);
-        assert_read_transaction_released(&table, "normally exhausted stream");
-        drop(stream);
+            let mut stream = transaction.keys(Some(start.clone()), descending);
+            let expected = if descending { [&key2, &key1] } else { [&key1, &key2] };
+            for key in expected {
+                assert_binary(block_on(stream.next()), Some(key), "exhausting the disk range");
+            }
+            assert_read_transaction_active(&table, "paused after the last yielded key");
+            assert!(block_on(stream.next()).is_none());
+            assert_read_transaction_released(&table, "normally exhausted disk range");
+        }
 
         drop(transaction);
         drop(table);
         drop(root);
+    }
+
+    #[cfg(unix)]
+    mod range_read_failures {
+        use std::fs::{File, OpenOptions};
+        use std::os::unix::fs::FileExt;
+
+        use super::*;
+        use redb::{BackendError, StorageBackend};
+
+        const NO_PAGE: u64 = u64::MAX;
+
+        #[derive(Debug)]
+        struct PageReads {
+            last: AtomicU64,
+            fail_at: AtomicU64,
+            failures: AtomicUsize,
+        }
+
+        #[derive(Debug)]
+        struct RangeTestFile {
+            file: File,
+            reads: Arc<PageReads>,
+        }
+
+        impl StorageBackend for RangeTestFile {
+            fn len(&self) -> Result<u64, BackendError> {
+                Ok(self.file.metadata()?.len())
+            }
+
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+                self.reads.last.store(offset, Ordering::Relaxed);
+                if self.reads.fail_at.load(Ordering::Relaxed) == offset {
+                    self.reads.failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(Error::other("Btree range test leaf read failure").into());
+                }
+                Ok(self.file.read_exact_at(out, offset)?)
+            }
+
+            fn set_len(&self, len: u64) -> Result<(), BackendError> {
+                Ok(self.file.set_len(len)?)
+            }
+
+            fn sync_data(&self) -> Result<(), BackendError> {
+                Ok(self.file.sync_data()?)
+            }
+
+            fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+                Ok(self.file.write_all_at(data, offset)?)
+            }
+        }
+
+        /// 从独立文件副本打开冷缓存（cold cache），以观测既有表路径的物理读取次数。
+        /// 测试控制器只在指定偏移报告读取错误，由生产代码处理范围读取（range scan）。
+        fn open_range_test_file(path: &Path) -> (Database, Arc<PageReads>) {
+            let reads = Arc::new(PageReads {
+                last: AtomicU64::new(NO_PAGE),
+                fail_at: AtomicU64::new(NO_PAGE),
+                failures: AtomicUsize::new(0),
+            });
+            let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+            let database = TableBuilder::new()
+                .set_cache_size(0)
+                .create_with_backend(RangeTestFile { file, reads: reads.clone() })
+                .expect("open the isolated Btree file with a cold cache");
+            (database, reads)
+        }
+
+        /// REDB-5-RANGE-FAULT。两端任一页读取失败时，两个方向的流（stream）均不产出。
+        /// 中段页失败时只保留已交付前缀（prefix），包含实际先交付的只写缓存（overlay）项。
+        /// 从真实点读（point read）定位各叶页（leaf page），输入副本由真实 redb 文件生成。
+        /// 逐项比较原始字节，保留已结束的流并观察独立文件后端（storage backend）是否释放。
+        #[test]
+        fn test_btree_range_rejects_failed_endpoints_and_preserves_iteration_prefix() {
+            let root = TempRoot::new();
+            let mut table = build_table(&root);
+            let entries: Vec<_> = (1..=128)
+                .map(|key| {
+                    let mut buffer = WriteBuffer::new();
+                    format!("{key:03}").repeat(252).encode(&mut buffer);
+                    (bon_usize(key), Binary::new(buffer.bytes))
+                })
+                .collect();
+            seed_redb(&table, &entries);
+
+            let calibration = root.path().join("range-calibration.redb");
+            fs::copy(&table.0.path, &calibration).expect("copy the persisted Btree file");
+            let (database, reads) = open_range_test_file(&calibration);
+            let read = database.begin_read().unwrap();
+            let file_table = read.open_table(DEFAULT_TABLE_NAME).unwrap();
+            let pages: Vec<_> = entries.iter().map(|(key, expected)| {
+                reads.last.store(NO_PAGE, Ordering::Relaxed);
+                let stored = file_table.get(key).unwrap().expect("persisted key exists");
+                assert_eq!(stored.value().as_ref(), expected.as_ref());
+                let offset = reads.last.load(Ordering::Relaxed);
+                assert_ne!(offset, NO_PAGE, "calibration must issue an actual leaf read");
+                offset
+            }).collect();
+            drop(file_table);
+            let backend = Arc::downgrade(&reads);
+            drop(reads);
+            drop(database);
+            assert!(backend.upgrade().is_some(), "a live read must retain its backend");
+            drop(read);
+            assert!(backend.upgrade().is_none(), "releasing the live read must free its backend");
+            assert_ne!(pages[0], pages[127]);
+            assert_ne!(pages[64], pages[0]);
+            assert_ne!(pages[64], pages[127]);
+
+            for descending in [false, true] {
+                let mut disk: Vec<_> = pages.iter().copied().zip(entries.iter()).collect();
+                if descending {
+                    disk.reverse();
+                }
+                let overlay = (bon_usize(if descending { usize::MAX } else { 0 }), bon_usize(300));
+                for (case, (page, count)) in [
+                    (NO_PAGE, disk.len()),
+                    (pages[0], 0),
+                    (pages[127], 0),
+                    (pages[64], disk.iter().position(|(offset, _)| *offset == pages[64]).unwrap()),
+                ].into_iter().enumerate() {
+                    for (values, bounded) in [(false, false), (false, true), (true, false), (true, true)] {
+                        let fixture = root.path().join(format!("range-{descending}-{case}-{values}-{bounded}.redb"));
+                        fs::copy(&calibration, &fixture).expect("isolate each leaf-read case");
+                        let (database, reads) = open_range_test_file(&fixture);
+                        let original = std::mem::replace(
+                            Arc::get_mut(&mut table.0).unwrap().inner.get_mut(),
+                            database,
+                        );
+                        let tx = table.transaction(Atom::from("Btree range leaf errors"), true, false, 5_000, 5_000);
+                        block_on(tx.upsert(overlay.0.clone(), overlay.1.clone())).unwrap();
+                        reads.fail_at.store(page, Ordering::Relaxed);
+                        let start = bounded.then(|| overlay.0.clone());
+                        let mut stream = if values {
+                            tx.values(start, descending).map(|(key, value)| (key, Some(value))).boxed()
+                        } else {
+                            tx.keys(start, descending).map(|key| (key, None)).boxed()
+                        };
+                        assert_eq!(reads.failures.load(Ordering::Relaxed), 0, "ranges are positioned on first poll");
+                        let rows = block_on((&mut stream).collect::<Vec<_>>());
+                        let mut expected = Vec::new();
+                        if count != 0 {
+                            expected.push((overlay.0.clone(), values.then(|| overlay.1.clone())));
+                            expected.extend(disk[..count].iter().map(|(_, (key, value))| {
+                                (key.clone(), values.then(|| value.clone()))
+                            }));
+                        }
+                        let label = format!("descending={descending}, values={values}, bounded={bounded}, failed page={page}");
+                        assert_eq!(rows.len(), expected.len(), "{label}");
+                        for ((key, value), (expected_key, expected_value)) in rows.into_iter().zip(&expected) {
+                            assert_eq!(key.as_ref(), expected_key.as_ref(), "{label}");
+                            assert_binary(value, expected_value.as_ref(), &label);
+                        }
+                        assert_eq!(reads.failures.load(Ordering::Relaxed), usize::from(page != NO_PAGE), "{label}");
+                        // I/O 错误会使文件拒绝整理（compaction）。移走表自身的文件所有权后，
+                        // 若已结束的流仍持有读事务，则独立文件后端（storage backend）也会存活。
+                        drop(tx);
+                        let database = std::mem::replace(
+                            Arc::get_mut(&mut table.0).expect("ended stream retained the table").inner.get_mut(),
+                            original,
+                        );
+                        let backend = Arc::downgrade(&reads);
+                        drop(reads);
+                        assert!(backend.upgrade().is_some(), "{label}: the file must still be open");
+                        drop(database);
+                        assert!(backend.upgrade().is_none(), "{label}: ended stream retained its file");
+                        drop(stream);
+                    }
+                }
+            }
+        }
     }
 }

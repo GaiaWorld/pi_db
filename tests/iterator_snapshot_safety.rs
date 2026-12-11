@@ -14,7 +14,8 @@
 //!
 //! 父测试在当前测试二进制的独立子进程中运行每个场景，并施加硬截止。矩阵覆盖：原红
 //! Memory `keys/values`、空表/单项/方向/包含边界、LogOrdered、Btree 纯 overlay 与已落入
-//! redb 的基线、首次 poll 前修改、其它事务提交、注册表移除、确定性跨任务交错、0/1/中段
+//! redb 的基线、Btree 范围读取（range scan）的数值极值和跨页边界、首次 poll 前修改、
+//! 其它事务提交、注册表移除、确定性跨任务交错、0/1/中段
 //! 取消、三类 COW 表的 `Weak` 精确释放、跨线程/跨运行时消费与取消、公开 DDL 驱动的
 //! Meta 修改、LogWrite 现状非回归，以及 debug/release/sanitizer 可复用的重复压力。断言
 //! 覆盖数量、顺序、键、值、实际状态变化、旧根强引用消失和资源释放后的可继续使用；任何
@@ -810,6 +811,148 @@ async fn exercise_btree_overlay_snapshot(db: &RealDb, kind: StreamKind) -> TestR
     exercise_ordered_table_mutation(db, BTREE_TABLE_NAME, kind).await
 }
 
+/// REDB-5-RANGE。通过公开入口（public API）验证空、单项与跨页范围读取（range scan）。
+///
+/// 只用整数参考顺序和原始值判断结果。落盘后验证磁盘范围，再由未提交的本地写入、覆盖
+/// 和删除验证只写缓存（overlay）优先、任一数据来源先耗尽，以及完全遮蔽时的结束行为。
+async fn exercise_btree_range_boundaries(rt: &MultiTaskRuntime<()>, db: &RealDb) -> TestResult<()> {
+    create_typed_test_table(
+        db,
+        BTREE_TABLE_NAME,
+        KVDBTableType::BtreeOrdTab,
+        true,
+        EnumType::Usize,
+        EnumType::Str,
+    )
+    .await?;
+    let check = db
+        .transaction(Atom::from("Btree empty range"), false, 10_000, 10_000)
+        .ok_or("database rejected empty Btree reader")?;
+    let mut model = BTreeMap::new();
+    let limits = [None, Some(0), Some(1), Some(2), Some(3), Some(usize::MAX)];
+    assert_btree_ranges("empty Btree", &check, &model, &limits).await?;
+    drop(check);
+
+    let seed = db
+        .transaction(Atom::from("Btree single persisted range"), true, 10_000, 10_000)
+        .ok_or("database rejected single-row Btree writer")?;
+    let single = "single".repeat(192 * 1024);
+    seed.upsert(vec![TableKV::new(
+        Atom::from(BTREE_TABLE_NAME),
+        encode_usize(2),
+        Some(encode_string(single.clone())),
+    )])
+    .await
+    .map_err(|error| format!("writing the single Btree row failed: {error:?}"))?;
+    commit_transaction(&seed, "Btree single persisted range").await?;
+    drop(seed);
+    wait_for_empty_cache(rt, db, BTREE_TABLE_NAME, Duration::from_secs(15)).await?;
+
+    let check = db
+        .transaction(Atom::from("Btree single range"), false, 10_000, 10_000)
+        .ok_or("database rejected single-row Btree reader")?;
+    model.insert(2, single);
+    assert_btree_ranges("one redb row", &check, &model, &limits).await?;
+    drop(check);
+
+    let seed = db
+        .transaction(Atom::from("Btree sparse persisted range"), true, 10_000, 10_000)
+        .ok_or("database rejected sparse Btree writer")?;
+    // 用合法但不连续的起点覆盖叶页（leaf page）间隙。每项超过一页，确保跨页推进。
+    for key in (2..=PERSISTED_LEN * 2).step_by(2) {
+        model.insert(key, persisted_value_for_key(key));
+    }
+    seed.upsert(
+        model
+            .iter()
+            .map(|(&key, value)| {
+                TableKV::new(
+                    Atom::from(BTREE_TABLE_NAME),
+                    encode_usize(key),
+                    Some(encode_string(value.clone())),
+                )
+            })
+            .collect(),
+    )
+    .await
+    .map_err(|error| format!("writing sparse Btree rows failed: {error:?}"))?;
+    commit_transaction(&seed, "Btree sparse persisted range").await?;
+    drop(seed);
+    wait_for_empty_cache(rt, db, BTREE_TABLE_NAME, Duration::from_secs(15)).await?;
+
+    let check = db
+        .transaction(Atom::from("Btree sparse merged range"), true, 10_000, 10_000)
+        .ok_or("database rejected sparse Btree reader")?;
+    let bounds = [
+        None, Some(0), Some(1), Some(2), Some(3), Some(254), Some(255), Some(256),
+        Some(257), Some(PERSISTED_LEN * 2 - 1), Some(PERSISTED_LEN * 2),
+        Some(PERSISTED_LEN * 2 + 1), Some(usize::MAX - 1), Some(usize::MAX),
+    ];
+    assert_btree_ranges("sparse redb rows", &check, &model, &bounds).await?;
+    let writes = [(0, "first"), (254, "replacement"), (255, "gap"), (usize::MAX, "last")];
+    check.upsert(
+        writes.iter().map(|&(key, value)| {
+            TableKV::new(Atom::from(BTREE_TABLE_NAME), encode_usize(key),
+                         Some(encode_string(value.to_owned())))
+        }).collect(),
+    )
+    .await
+    .map_err(|error| format!("writing sparse Btree overlay failed: {error:?}"))?;
+    model.extend(writes.map(|(key, value)| (key, value.to_owned())));
+
+    for (phase, keys) in [
+        ("mixed Btree data and tombstones", Some(vec![2, 256, PERSISTED_LEN * 2])),
+        ("all Btree rows hidden", None),
+    ] {
+        let keys = keys.unwrap_or_else(|| model.keys().copied().collect());
+        let expected: Vec<_> = keys.iter().map(|key| model.remove(key)).collect();
+        let observed = check
+            .delete(keys.into_iter().map(|key| {
+                TableKV::new(Atom::from(BTREE_TABLE_NAME), encode_usize(key), None)
+            }).collect())
+            .await
+            .map_err(|error| format!("deleting sparse Btree rows failed: {error:?}"))?;
+        let observed: TestResult<Vec<_>> = observed.iter().map(|value| {
+            value.as_ref().map(decode_string).transpose()
+        }).collect();
+        assert_exact_sequence(phase, &expected, &observed?)?;
+        assert_btree_ranges(phase, &check, &model, &bounds).await?;
+    }
+    Ok(())
+}
+
+/// 用整数参考映射逐项比对公开的两种流。调用方负责准备持久页或未提交的本地改动。
+/// 同一批含边界和无界输入均执行正序、逆序，分别确认有序键和对应值。
+async fn assert_btree_ranges(
+    phase: &str,
+    transaction: &RealTransaction,
+    model: &BTreeMap<usize, String>,
+    bounds: &[Option<usize>],
+) -> TestResult<()> {
+    for &start in bounds {
+        for descending in [false, true] {
+            let mut expected: Vec<_> = model
+                .iter()
+                .filter(|(&key, _)| {
+                    start.is_none_or(|bound| if descending { key <= bound } else { key >= bound })
+                })
+                .map(|(&key, value)| (key, value.as_str()))
+                .collect();
+            if descending {
+                expected.reverse();
+            }
+            let label = format!("{phase}, start={start:?}, descending={descending}");
+            let keys = collect_keys(transaction, BTREE_TABLE_NAME, start, descending).await?;
+            let values = collect_string_values(transaction, BTREE_TABLE_NAME, start, descending).await?;
+            let expected_keys: Vec<_> = expected.iter().map(|&(key, _)| key).collect();
+            let observed: Vec<_> = values.iter().map(|(key, value)| (*key, value.as_str())).collect();
+            assert_exact_sequence(&label, &expected_keys, &keys)?;
+            assert_exact_sequence(&label, &expected, &observed)?;
+        }
+    }
+    Ok(())
+}
+
 /// 构造已确认进入 redb 的基线，再叠加更新、tombstone 和新增项。
 async fn exercise_btree_persisted_snapshot(
     rt: &MultiTaskRuntime<()>,
@@ -915,6 +1058,31 @@ async fn exercise_btree_persisted_snapshot(
         .map_err(|error| format!("writing Btree overlay failed: {error:?}"))?;
     for (key, value) in overlay_writes {
         model.insert(key, value);
+    }
+
+    // 磁盘和私有只写缓存同时存在时，两种公开流都要按同一包含边界返回完整参考集合。
+    // 0 是墓碑，32 是覆写，64 只在磁盘，999 在两段之间，1_031 是缓存末项。
+    for (start, descending) in [(0, true), (32, false), (64, true), (999, false),
+                                (1_031, false), (1_032, false), (1_032, true)] {
+        let mut expected: Vec<_> = model.iter().filter(|(key, _)| {
+            if descending { **key <= start } else { **key >= start }
+        }).collect();
+        if descending {
+            expected.reverse();
+        }
+        let label = format!("Btree persisted range from {start}, descending={descending}");
+        match kind {
+            StreamKind::Keys => {
+                let expected: Vec<_> = expected.into_iter().map(|(key, _)| *key).collect();
+                let observed = collect_keys(&transaction, BTREE_TABLE_NAME, Some(start), descending).await?;
+                assert_exact_sequence(&label, &expected, &observed)?;
+            },
+            StreamKind::Values => {
+                let expected: Vec<_> = expected.into_iter().map(|(key, value)| (*key, value.clone())).collect();
+                let observed = collect_string_values(&transaction, BTREE_TABLE_NAME, Some(start), descending).await?;
+                assert_exact_sequence(&label, &expected, &observed)?;
+            },
+        }
     }
 
     let expected_keys: Vec<_> = model.keys().copied().collect();
@@ -1777,6 +1945,7 @@ fn run_child_phase(phase: &str, root: &Path) -> TestResult<()> {
             "btree-overlay-values-mutation" => {
                 exercise_btree_overlay_snapshot(&db, StreamKind::Values).await
             }
+            "btree-range-boundaries" => exercise_btree_range_boundaries(&rt, &db).await,
             "btree-persisted-keys-mutation" => {
                 exercise_btree_persisted_snapshot(&rt, &db, StreamKind::Keys).await
             }
@@ -1846,6 +2015,7 @@ fn test_iterator_snapshot_safety_matrix() {
         "logordered-values-mutation",
         "btree-overlay-keys-mutation",
         "btree-overlay-values-mutation",
+        "btree-range-boundaries",
         "btree-persisted-keys-mutation",
         "btree-persisted-values-mutation",
         "other-transaction-commit",

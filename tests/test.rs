@@ -25,7 +25,7 @@ use pi_async_transaction::{ErrorLevel, Transaction2Pc,
 use pi_ordmap::ordmap::OrdMap;
 use pi_store::{log_store::log_file::{PairLoader, LogFile, LogMethod},
                commit_logger::CommitLoggerBuilder};
-use redb::{Builder, TableDefinition, ReadOnlyTable, Table};
+use redb::{Builder, ReadOnlyTable, ReadableDatabase, ReadableTable, TableDefinition};
 
 use pi_db::{Binary,
             KVDBTableType,
