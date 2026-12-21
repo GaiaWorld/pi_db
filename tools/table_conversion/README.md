@@ -38,6 +38,13 @@ tool=./target/release/pi_db_table_conversion
 "$tool" btreefile2logfile /data/btreedb /data/logdb-restored
 ```
 
+## test 的退出条件
+
+`test` 沿用旧版的双运行时和事务监听器，不执行转换命令的格式预检。请先确认 B 树文件已升级到 v3。
+表统计以 `tab_name:表名, size:记录数` 输出。主线程等待监听器收到事件并满足原有事务计数条件。
+没有事务事件时，即使表已打印完毕也会继续等待，空库可能没有输出。可用 Ctrl+C 结束进程。
+表统计输出不代表后台数据已全部落盘。
+
 ## 转换范围和完成条件
 
 - `test` 列出非空持久化表和记录数。转换命令按相同规则选表，保留表名、键值类型和数据。
@@ -52,7 +59,7 @@ tool=./target/release/pi_db_table_conversion
 
 优先用 `test` 或正常的 `pi_db` 启动流程打开。后台任务可能持有表文件直到进程退出，
 此时直接调用 redb 的 `ReadOnlyDatabase::open` 可能返回 `RepairAborted`。
-工具预检遇到这个错误时，会交给 `pi_db` 读写打开并执行恢复。单独使用 redb 读取文件时，
+转换命令预检遇到这个错误时，会交给 `pi_db` 读写打开并执行恢复。单独使用 redb 读取文件时，
 先确认没有其他进程占用，再用 `Database::open` 正常打开并关闭文件，之后重试只读打开。
 
 ## 测试

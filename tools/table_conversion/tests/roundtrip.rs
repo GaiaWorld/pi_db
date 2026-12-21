@@ -27,7 +27,13 @@ fn binary(n: u64) -> Binary {
 }
 
 // 独立进程创建和校验日志库，确保每次打开时上个进程已释放所有表和 WAL。
-fn log_database(path: &Path, seed: bool) {
+enum Stage {
+    Seed,
+    Pending,
+    Verify,
+}
+
+fn log_database(path: &Path, stage: Stage) {
     let _clock = startup_global_time_loop(100);
     let rt = MultiTaskRuntimeBuilder::default().build();
     futures::executor::block_on(async {
@@ -40,7 +46,7 @@ fn log_database(path: &Path, seed: bool) {
             .startup(true)
             .await
             .unwrap();
-        if seed {
+        if !matches!(stage, Stage::Verify) {
             let tx = db
                 .transaction(Atom::from("create"), true, 10000, 10000)
                 .unwrap();
@@ -66,6 +72,11 @@ fn log_database(path: &Path, seed: bool) {
             }
             let token = tx.prepare_modified().await.unwrap();
             tx.commit_modified(token).await.unwrap();
+            if matches!(stage, Stage::Pending) {
+                // 根 WAL 已提交，表文件尚未确认。让下一进程走正常启动重放路径。
+                assert!(logger.waiting_confirm_count().await > 0);
+                return;
+            }
             let start = Instant::now();
             while logger.waiting_confirm_count().await != 0 {
                 assert!(start.elapsed() < Duration::from_secs(150));
@@ -91,13 +102,62 @@ fn log_database(path: &Path, seed: bool) {
     });
 }
 
+fn assert_inspection(root: &Path, db: &str) {
+    // 旧版 test 由事务事件决定退出。只验证逐表输出，读完后结束本测试的子进程。
+    let output = root.join("inspection.log");
+    let mut child = Command::new(TOOL)
+        .current_dir(root)
+        .args(["test", db])
+        .stdout(std::fs::File::create(&output).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let stdout = std::fs::read_to_string(&output).unwrap();
+        let printed = TABLES.iter().all(|(name, count)| {
+            stdout
+                .lines()
+                .any(|line| line == format!("tab_name:{name}, size:{count}"))
+        });
+        if printed
+            || child.try_wait().unwrap().is_some()
+            || start.elapsed() > Duration::from_secs(15)
+        {
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(printed, "未收到完整表统计 {stdout}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn inspection_replays_pending_wal() {
+    const SEED: &str = "PI_DB_TEST_PENDING_WAL_SEED";
+    if std::env::var_os(SEED).is_some() {
+        return log_database(Path::new("pending"), Stage::Pending);
+    }
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "inspection_replays_pending_wal"])
+            .current_dir(root.path())
+            .env(SEED, "1")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_inspection(root.path(), "pending");
+}
+
 #[test]
 #[ignore = "等待真实数据库定时落盘，约需三分钟"]
 fn round_trip() {
     const STAGE: &str = "PI_DB_CONVERSION_TEST_STAGE";
     match std::env::var(STAGE).as_deref() {
-        Ok("seed") => return log_database(Path::new("seed"), true),
-        Ok("result") => return log_database(Path::new("result"), false),
+        Ok("seed") => return log_database(Path::new("seed"), Stage::Seed),
+        Ok("result") => return log_database(Path::new("result"), Stage::Verify),
         _ => {}
     }
     let root = tempfile::tempdir().unwrap();
@@ -124,7 +184,7 @@ fn round_trip() {
         );
     };
     run(&["logfile2btreefile", "seed", "btree", "--batch", "2"]);
-    run(&["test", "btree"]);
+    assert_inspection(root.path(), "btree");
     run(&["btreefile2logfile", "btree", "result", "-b", "2"]);
     for (name, count) in TABLES {
         let path = root

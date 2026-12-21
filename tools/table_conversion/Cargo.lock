@@ -1163,6 +1163,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossbeam-channel",
  "env_logger",
  "futures",
  "pi-async-rt",
@@ -1173,6 +1174,7 @@ dependencies = [
  "pi_guid",
  "pi_sinfo",
  "pi_store",
+ "pi_time 0.5.2",
  "redb 2.6.3",
  "redb 5.0.1",
  "tempfile",

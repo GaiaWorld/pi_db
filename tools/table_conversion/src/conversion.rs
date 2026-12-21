@@ -128,14 +128,6 @@ async fn source(rt: &MultiTaskRuntime<()>, path: &Path) -> Result<(Database, Vec
     Ok((db, tables))
 }
 
-pub(super) async fn inspect(rt: &MultiTaskRuntime<()>, path: &Path) -> Result<()> {
-    let (_db, tables) = source(rt, path).await?;
-    for table in tables {
-        println!("tab_name:{}, size:{}", table.name, table.size);
-    }
-    Ok(())
-}
-
 async fn commit(tx: Transaction) -> Result<()> {
     let result = match tx.prepare_modified().await {
         Ok(token) => tx.commit_modified(token).await,

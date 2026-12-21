@@ -79,7 +79,21 @@ fn empty_database_and_same_path() {
     assert!(!root.path().join("src/.commit_log").exists());
     let empty = run(&["logfile2btreefile", "src", "out"]);
     assert!(empty.status.success(), "{empty:?}");
-    let inspection = run(&["test", "out"]);
-    assert!(inspection.status.success(), "{inspection:?}");
-    assert!(!String::from_utf8_lossy(&inspection.stdout).contains("tab_name:"));
+    assert!(root.path().join("out/.tables_meta").is_dir());
+}
+
+#[test]
+fn inspection_keeps_missing_path_message() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(TOOL)
+        .current_dir(root.path())
+        .args(["test", "missing"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        r#"path:"missing" not exist"#
+    );
+    assert!(!root.path().join("missing").exists());
 }
