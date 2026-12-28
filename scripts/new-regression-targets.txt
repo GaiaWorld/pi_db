@@ -2,6 +2,7 @@
 # `-` 表示运行该 target 中全部非 ignored 测试；本清单永久排除 tests/test.rs。
 btree_delete_old_value -
 btree_redb_prepare_baseline -
+close_error_contract -
 commit_confirmation_contract -
 commit_confirmation_real_environment -
 core_types_contract -

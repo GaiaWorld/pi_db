@@ -58,20 +58,20 @@ pub struct CloseFailure {
 impl CloseError {
     /// 借用整轮的错误集合，O(1)，不分配或访问文件；初始化调用错误返回空切片。
     pub fn causes(&self) -> &[CloseFailure] {
-        todo!("借用错误原因：初始化错误为空；关闭失败保留所有原始条目及顺序，不分配")
+        inner::causes(self)
     }
 }
 
 impl fmt::Display for CloseError {
     /// 写出初始化被拒的具体原因，或逐项写出本轮已保存的失败和可得身份。
     fn fmt(&self, _out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("区分初始化时拒绝关闭和整轮失败；输出全部可定位原因，传播格式化写入错误")
+        inner::format_error(self, _out)
     }
 }
 
 impl Error for CloseError {
     /// 标准错误链（error chain）仅容纳一个直接来源；全部来源通过 `causes()` 获取。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        todo!("借用第一个实际错误来源；没有来源时返回 None，不丢失完整原因集合")
+        inner::first_source(self)
     }
 }
