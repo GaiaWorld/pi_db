@@ -27,7 +27,7 @@ fn test_initializing_refusal_is_not_a_terminal_failure() {
     assert!(error.source().is_none());
 }
 
-/// 两个引擎使用相同表名和路径；第二条没有事务或检查点身份。只构造公开的错误值。
+/// 两个引擎（engine）使用相同表名和路径；第二条没有事务标识（TID）或检查点（checkpoint）。
 fn two_failures(first: Arc<io::Error>) -> Arc<[CloseFailure]> {
     let table = Atom::from("orders");
     let path = PathBuf::from("unopened-file.redb");
@@ -84,13 +84,20 @@ fn test_terminal_display_reports_each_context_and_propagates_write_errors() {
     let (_, first) = before_second
         .split_once("write-back")
         .expect("缺少第一阶段或顺序颠倒");
-    for common in ["orders", "unopened-file.redb"] {
-        assert!(
-            first.contains(common) && second.contains(common),
-            "缺少定位信息：{message}"
-        );
+    for row in [first, second] {
+        assert_field(row, "表", "orders");
+        assert_field(row, "路径", "unopened-file.redb");
     }
-    for only_first in ["71249", "TID=81093", "CID=92357", "10639", "first-source"] {
+    for (label, value) in [
+        ("引擎", "71249"),
+        ("TID", "81093"),
+        ("CID", "92357"),
+        ("检查点", "10639"),
+    ] {
+        assert_field(first, label, value);
+    }
+    assert_field(second, "引擎", "45713");
+    for only_first in ["71249", "81093", "92357", "10639", "first-source"] {
         assert!(
             first.contains(only_first) && !second.contains(only_first),
             "第一项信息错位：{message}"
@@ -102,7 +109,7 @@ fn test_terminal_display_reports_each_context_and_propagates_write_errors() {
             "第二项信息错位：{message}"
         );
     }
-    for unavailable in ["TID=", "CID=", "检查点="] {
+    for unavailable in ["TID", "CID", "检查点"] {
         assert!(
             !second.contains(unavailable),
             "缺失身份不能补为零：{second}"
@@ -112,6 +119,35 @@ fn test_terminal_display_reports_each_context_and_propagates_write_errors() {
     let mut buffer = vec![0; before_second.len()];
     let err = write!(buffer.as_mut_slice(), "{error}").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
+/// 判定标注和紧随其后的值是否相符，忽略说明文字使用的分隔标点和空格。
+fn assert_field(row: &str, label: &str, value: &str) {
+    let mut parts = row
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.'))
+        .filter(|part| !part.is_empty());
+    assert!(
+        parts.find(|part| *part == label).is_some() && parts.next() == Some(value),
+        "缺少或错配的标注 {label} 与值 {value}：{row}"
+    );
+}
+
+/// 根事务标识（TID）可以早于提交标识（CID）；只有前者时仍能定位，不能编造后者。
+#[test]
+fn test_terminal_display_before_commit_id_assignment() {
+    let error = CloseError::Failed(Arc::from([CloseFailure {
+        stage: "before-commit",
+        table: None,
+        path: None,
+        engine_id: None,
+        transaction_id: Some(Guid(81093)),
+        commit_id: None,
+        checkpoint: None,
+        source: Arc::new(io::Error::other("no-commit-id")),
+    }]));
+    let message = error.to_string();
+    assert_field(&message, "TID", "81093");
+    assert!(!message.contains("CID"), "虚构了提交标识（CID）：{message}");
 }
 
 /// 没有任何表或文件定位信息时，仍保留阶段和原始来源，不虚构所属表或路径。
@@ -130,7 +166,7 @@ fn test_database_wide_failure_without_table_context() {
     assert_eq!(error.causes().len(), 1);
     let message = error.to_string();
     assert!(message.contains("final-confirmation") && message.contains("outcome-unknown"));
-    for unavailable in ["表=", "路径=", "引擎=", "TID=", "CID=", "检查点="] {
+    for unavailable in ["表", "路径", "引擎", "TID", "CID", "检查点"] {
         assert!(
             !message.contains(unavailable),
             "引入了未知的定位信息：{message}"
