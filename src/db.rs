@@ -16,6 +16,10 @@
 //! 当前契约由 `tests/manager_contract.rs` 验证，根生命周期由
 //! `tests/root_transaction_lifecycle.rs` 验证。
 
+#[path = "db_close.rs"]
+mod close;
+pub use self::close::{CloseError, CloseFailure, CloseStatus};
+
 use std::mem::swap;
 use std::time::{Duration, Instant};
 use std::convert::TryInto;
