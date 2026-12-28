@@ -92,7 +92,7 @@ fn test_manager_listener_normal_contract() {
         .await?;
         verify_real_confirmation_events(&rt, &fixture, &observation_rx).await?;
         verify_no_listener_error(&rt, &root_path).await?;
-        fixture.db.close();
+        assert!(fixture.db.close(None).await.map_err(|e| e.to_string())?);
         Ok(())
     })
     .unwrap_or_else(|error| panic!("manager listener normal contract failed: {error}"));
@@ -372,7 +372,7 @@ async fn verify_no_listener_error(
         &error.kind(),
         &ErrorKind::ConnectionAborted,
     )?;
-    fixture.db.close();
+    assert!(fixture.db.close(None).await.map_err(|e| e.to_string())?);
     Ok(())
 }
 

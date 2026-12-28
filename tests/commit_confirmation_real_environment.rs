@@ -55,7 +55,7 @@ use pi_async_rt::rt::{
     multi_thread::{MultiTaskRuntime, MultiTaskRuntimeBuilder},
     startup_global_time_loop, AsyncRuntime,
 };
-use pi_async_transaction::{manager_2pc::Transaction2PcManager, AsyncCommitLog};
+use pi_async_transaction::{manager_2pc::Transaction2PcManager, AsyncCommitLog, Transaction2Pc};
 use pi_atom::Atom;
 use pi_bon::{Decode, Encode, ReadBuffer, WriteBuffer};
 use pi_db::{
@@ -673,9 +673,22 @@ async fn phase_fault(rt: MultiTaskRuntime<()>, root: PathBuf) -> TestResult<()> 
         ));
     }
 
-    println!(
-        "confirmation fault evidence: table={table_file:?}, table_len={table_len_before}, logger={failed_state:?}, bak_count={bak_after}, captured_errors={storage_errors:?}"
-    );
+    let cid = failed_transaction.get_commit_uid().expect("日志已实际追加，必须有 CID");
+    let checkpoint = logger.check_point_of(cid.clone()).await.expect("未确认 WAL 必须仍有检查点");
+    let error = db.close(None).await.expect_err("表文件写入失败不得公布关闭成功");
+    let details = error.causes();
+    assert_eq!(details.len(), 1, "{error}");
+    let item = &details[0];
+    assert_eq!(item.table.as_ref().map(|name| name.as_str()), Some(TABLE_NAME));
+    assert_eq!(item.path.as_ref(), Some(&table_path));
+    assert_eq!(item.transaction_id, failed_transaction.get_transaction_uid());
+    assert_eq!(item.commit_id.as_ref(), Some(&cid));
+    assert_eq!(item.checkpoint, Some(checkpoint));
+    assert!(item.engine_id.is_some());
+    let repeated = db.close(Some(Duration::ZERO)).await.unwrap_err();
+    assert!(std::ptr::eq(details, repeated.causes()));
+    assert_eq!(logger_state(&logger).await, failed_state);
+    println!("confirmation fault evidence: table={table_file:?}, table_len={table_len_before}, logger={failed_state:?}, bak_count={bak_after}, captured_errors={storage_errors:?}, close={error}");
     Ok(())
 }
 

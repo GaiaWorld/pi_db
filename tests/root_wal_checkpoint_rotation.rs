@@ -107,6 +107,7 @@ struct GatedCommitLogger {
 
 struct FlushGate {
     armed: AtomicBool,
+    hold_confirm: AtomicBool,
     pending_uid: Mutex<Option<Guid>>,
     entered_tx: AsyncSender<(Guid, usize)>,
     release_rx: AsyncReceiver<()>,
@@ -162,6 +163,7 @@ fn gated_commit_logger(inner: CommitLogger) -> (GatedCommitLogger, FlushGateCont
     let (release_tx, release_rx) = async_bounded(1);
     let gate = Arc::new(FlushGate {
         armed: AtomicBool::new(false),
+        hold_confirm: AtomicBool::new(false),
         pending_uid: Mutex::new(None),
         entered_tx,
         release_rx,
@@ -254,7 +256,15 @@ impl AsyncCommitLog for GatedCommitLogger {
     }
 
     fn confirm(&self, commit_uid: Self::Cid) -> BoxFuture<'static, IoResult<()>> {
-        self.inner.confirm(commit_uid)
+        if !self.gate.hold_confirm.swap(false, Ordering::AcqRel) { return self.inner.confirm(commit_uid); }
+        let logger = self.clone();
+        async move {
+            let checkpoint = logger.inner.check_point_of(commit_uid.clone()).await.unwrap();
+            logger.inner.confirm(commit_uid.clone()).await?;
+            logger.gate.entered_tx.send((commit_uid, checkpoint)).await.map_err(IoError::other)?;
+            logger.gate.release_rx.recv().await.map_err(IoError::other)?;
+            Err(IoError::other("外部日志器在移除检查点后返回错误"))
+        }.boxed()
     }
 
     fn start_replay<B, F>(
@@ -360,6 +370,45 @@ fn test_manager_rotation_writes_transaction_wal_to_registered_checkpoint() {
         );
     }
     fs::remove_dir_all(&root).expect("cleaning manager WAL rotation root must succeed");
+}
+
+/// 外部日志器已完成真实文件操作且计数归零，但尚未交回结果；不能提前关闭或丢失原检查点。
+#[test]
+fn test_shutdown_waits_for_confirm_result_after_checkpoint_removal() {
+    let path = unique_temp_root("shutdown-confirm");
+    let owned = path.clone();
+    let result = run_on_runtime(RUNTIME_TIMEOUT, move |rt| async move {
+        let (db, _, logger, gate) = build_gated_database(&rt, &owned).await?;
+        let tr = writable_transaction_for(&db, "shutdown-confirm-ddl")?;
+        let table = Atom::from("close-confirm-table");
+        tr.create_table(table.clone(), KVTableMeta::new(KVDBTableType::BtreeOrdTab, true, EnumType::Usize, EnumType::Usize), false)
+            .await.map_err(|e| e.to_string())?;
+        let token = tr.prepare_modified().await.map_err(|e| format!("{e:?}"))?;
+        let cid = tr.get_commit_uid().unwrap(); let tid = tr.get_transaction_uid().unwrap();
+        gate.gate.hold_confirm.store(true, Ordering::Release);
+        tr.commit_modified(token).await.map_err(|e| format!("{e:?}"))?;
+        let closed = db.close(None);
+        let (observed, cp) = gate.wait_until_entered().await?;
+        assert_eq!(observed, cid);
+        assert_eq!(logger.waiting_confirm_count().await, 0);
+        assert_eq!(logger.check_point_of(cid.clone()).await, None);
+        assert!(matches!(db.close_status(), pi_db::db::CloseStatus::Closing));
+        assert!(!db.close(Some(Duration::from_millis(3))).await.map_err(|e| e.to_string())?);
+        gate.release().await?;
+        let error = closed.await.unwrap_err();
+        assert_eq!(error.causes().len(), 1, "{error}");
+        let failure = &error.causes()[0];
+        assert_eq!(failure.transaction_id, Some(tid));
+        assert_eq!(failure.commit_id, Some(cid));
+        assert_eq!(failure.checkpoint, Some(cp));
+        assert_eq!(failure.source.downcast_ref::<IoError>().unwrap().to_string(), "外部日志器在移除检查点后返回错误");
+        let again = db.close(None).await.unwrap_err();
+        assert!(std::ptr::eq(error.causes(), again.causes()));
+        redb::ReadOnlyDatabase::open(db.table_path(&table).await.unwrap()).and_then(|db| db.close()).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    let _ = fs::remove_dir_all(&path);
+    result.unwrap();
 }
 
 /// 最终数据红线：竞争窗口后的未确认写必须由生产 `try_repair` 恢复并最终进入数据文件。

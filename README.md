@@ -11,8 +11,8 @@
 B 树表（B-tree table）使用 `redb = "5.0"`。空目录可用于创建新库，既有的 `table.dat` 须为
 redb v3 格式。打开 v2 等旧格式文件会被拒绝，直接调用 `BtreeOrderedTable::new` 时会触发 `panic`。
 
-切换引擎版本前，先停止写入，退出占用文件的进程，并确认文件句柄（file handle）已释放。
-`KVDBManager::close()` 执行软关闭（soft close），后台收集任务（collector）仍可能持有表文件。
+切换引擎版本前，先停止写入并检查 `db.close(None).await` 的结果。关闭成功后，本库打开的
+B 树表（B-tree table）文件已逐一显式关闭。其它进程和外部日志器（logger）的文件由其所有者释放。
 升级前保存同一时点的完整数据库目录和根前导日志（WAL）。整库回退时恢复这份备份，回到
 升级前保存数据的时点。
 
@@ -142,28 +142,33 @@ sanitizer 或基准。未来下游准备启用该表时，必须先重新冻结 
 
 <a id="manager-soft-close-boundary"></a>
 
-### Manager 软关闭边界
+### 如何安全关闭一个数据库实例（database instance）
 
-`KVDBManager::close()` 当前是立即返回的软关闭标记，不是 graceful shutdown。它会阻止后续
-`transaction()` 创建新根，但不会取消 close 前已经创建的根，也不会阻断已经 Prepared 的普通/
-版本提交或可恢复失败事务的 rollback；需要根 WAL 的既有提交仍沿原链确认。最后一个活跃事务
-结束后状态不会自动从 Closing 推进 Closed，需再次调用 `close()`。
+`db.close(None)` 在调用时就停止接纳新工作，返回可独立等待的对象（future）。即使丢弃它，
+关闭也会继续。所有副本等待同一轮。若手上还有根事务（root transaction），先发起关闭，再按
+原约定提交、回滚或释放；迭代流（stream）也要读到 `None` 或释放。别一边持有未完成工作一边等它结束。
 
-该方法不等待 collector/listener 退出、文件句柄释放、所有异步数据持久化或根 WAL 确认，
-因此返回不代表数据库已经可以安全地在同一路径重建。`tests/manager_contract.rs` 使用真实
-runtime、事务管理器、CommitLogger、Memory 表和文件系统验证上述当前行为，并同时检查最终值、
-版本回执、事务计数、根 WAL append 以及确认完成数/等待数的严格守恒；它不要求 `close()`
-返回时其它既有异步确认已经完成。并发创建与 close 的线性化、关闭后 maintenance/listener 行为
-及完整资源释放仍不属于现有保证。完整调用链、状态边界和验收矩阵见
-`docs/MANAGER_SOFT_CLOSE_ACCEPTANCE.md`；本轮只读审计发现但尚未动态确认的 listener、路径与
-maintenance 后续项见 `docs/MANAGER_AUDIT_FOLLOWUPS.md`。
+```rust
+let closed = db.close(None);
+drop(unused_transaction); // 已取得、尚未预提交且不再使用的根事务（root transaction）
+assert!(closed.await?);
+```
 
-Manager 的路径和表查询 API 不参与事务，也不读取软关闭状态：路径 getter 返回构建时词法
-路径，逐表查询在当前 registry 中查找，未注册的空名、超限名和已删表按缺表返回；
-Closing/Closed 后只要句柄仍存活就可继续查询。删表在动作阶段已经移除 registry，提交负责
-Meta tombstone 的根 WAL 闭环，但不会删除旧物理目录；多次查询之间不构成共同快照。当前精确
-矩阵、锁边界、统计限制和真实验收见 `docs/MANAGER_QUERY_PATH_ACCEPTANCE.md`。这不是路径
-containment、删表 rollback 或 graceful shutdown 保证。
+| 调用结果 | 含义 |
+| --- | --- |
+| `Ok(true)` | 本库已完成已受理工作、表回写、根前导日志（WAL）确认和事件交付，并逐一显式关闭了本库的 B 树表（B-tree table）引擎。 |
+| `Ok(false)` | 只有本次等待到期。可再次等待或用 `close_status()` 同步查看。 |
+| `Err(CloseError::Initializing)` | 这次调用早于启动完成，没有发起关闭。即使稍后才等待，仍是这次错误。 |
+| `Err(CloseError::Failed(_))` | 本轮结束，但至少一项失败或无法确认结果。通过 `causes()` 读取每项原因，保留相关文件和日志。重复调用返回同一份结果。 |
+
+`None` 等到终态（terminal state），`Some(Duration::ZERO)` 在调用点看一次；其它时长从调用点起算，
+按终态（terminal state）实际发布时刻裁决。正时长需要运行时（runtime）启用并持续驱动定时器（timer）。
+同步回调（callback）可发起关闭，把等待交给别处。结果无法证明已停止读写时保持 `Closing`。
+本库不停止共享运行时（runtime）、外部日志器（logger）或宿主的采集任务。
+
+从 `Closing` 起，新 `transaction()` 返回 `None`；独立的版本查询、日志轮换、表整理和事件请求返回错误。
+路径、表清单、内存中的属性仍可读；B 树表（B-tree table）的 `table_record_size` 返回 `None`，
+不为统计重新打开文件。用 `is_exist` 区分缺表。Linux 上 `cleanup_buffer_after_collect_table` 返回 `false`。
 
 `startup_with_listener` 使用无界事件通道和单个长期 runtime 任务串行调用同步回调。持续有事件
 时每批最多 3072 项并在满批后立即交付；不足上限时会等待最多五轮 10ms 空闲窗口再交付，因此
@@ -547,41 +552,18 @@ OpenTelemetry 标准语义使用 no-op Meter，但 tracing loop 仍会正常运�
    一个 ID、一个活动采样来源；不是每个名称各采一次。表、事务和内部 clone 不逐次登记。
 2. **共享核心的最终注销由生命周期责任方统一协调。** 幂等登记和追加名称都不是引用计数
    登记，不产生各组件独立的注销权；`unregister_runtime_metrics(id)` 会撤销该核心的全部
-   名称。组件退出、初始化失败、对象 Drop 或数据库软 `close()` 时，不能擅自注销仍被其它
+   名称。组件退出、初始化失败、对象 Drop 或数据库调用 `close(None)` 时，不能擅自注销仍被其它
    组件使用的核心。具体 ID 保存、失败清理及交接方式必须先对齐，不能按“登记成功，所以
    本组件可以独自注销”处理。最终按既有流程停止新采集轮和重登记、注销、等待旧轮返回并
    让已投递采样实际收尾，再按原流程关闭；注销本身不是取消、排空或关闭回执。
 3. **进程级初始化、采集和运输继续由宿主负责。** 这不要求宿主代替每个库登记自己的名称，
    也不授权本库为共享核心增加独立的采集循环、Provider 或关闭行为。
 
-本库登记方案当前处于重新对齐阶段，尚未冻结或实现。需统一确定所有登记点、命名编号、
-功能开关、ID 保存位置、失败/显式降级策略及生命周期交接，再批量实现和验证。登记失败
-不能 `unwrap` 或静默忽略；不得为观测擅自修改公开 API、启动失败语义或业务热路径。
-`KVDBManagerBuilder::new` 当前只保存配置、不登记，`KVDBManager::close()` 当前也只软关闭；
-具体选用哪个初始化位置，不能从这份说明推定已经获准修改。
-
-登记和注销本身不要求 `pi-async-rt/trace`；运行时指标初始化和采集上报需要该 feature。
-`pi_db/trace` 当前只显式启用本库 OpenTelemetry 与 `pi_logger` 依赖，不保证转发
-`pi-async-rt/trace`。宿主需统一核验最终 feature 图和链接库副本，先安装有效 MeterProvider，
-再调用 `init_runtime_metrics_reporting`；随后由已有、允许等待且不负责推进目标运行时及其
-依赖工作的外部线程调用同步 `collect_and_report_runtime_metrics`。不得将该同步采集入口
-放进数据库现有的 15 秒异步 tracing loop；本库不另建运行时采集循环、不安装/替换全局
-Provider，也不重复启动全局时钟。数据库指标与运行时指标是两套不同职责的观测入口。
-
-本轮 `2026-10-20` 核验的本地源码为 `pi-async-rt 0.5.17`，而本库独立锁文件仍解析 registry
-`0.5.2`，后者没有新增 `runtime_metrics` API。主库 manifest 保持现有 `pi-async-rt = "0.5"`；
-实际接入时须通过 `cargo tree -i pi-async-rt` 和 feature 图确认实际包含该接口，并与采集方
-使用同一链接库副本，不能只根据本地目录或 README 的阶段版本号判断已经接入。
-本地 `0.5.17` 支持同核心追加观测名，仍共享一个 ID、一次采样和统一注销；累计预算按不同
-`(核心 ID, 原始名称)` 计算，最多 1024 份，注销不返还。不要沿用旧版异名必报 `NameConflict`
-或每个别名拥有独立注销权的理解；合并展示名连同分隔符也不能超过 256 个 UTF-8 字节。
-
-`tools/table_conversion` 的五处自建运行时代码仍依赖 `pi-async-rt 0.2` 等旧接口；
-`tools/log_files_upgrade` 的一处构建代码与旧 manifest 也未形成当前指标接入基线。两者按本轮
-约定暂不升级、不登记；测试和基准临时实例也不批量登记。目前只补充、纠正注释与接入说明，
-没有新增登记点或修改业务执行语句，尚未运行登记测试或复测上游采集/SDK/关闭能力。
-后续登记测试按项目设计者要求，只验证已对齐位置的参数正确及返回成功，不重复上游测试；
-当前静态核验和历史数据库测试都不是实际接入成功的证据。
+原生目标启用 `pi_db/trace` 时，成功启动的最后阶段会登记名称 `pi_db-multi-{runtime_id}`，
+随后才发布 `Running`。`runtime_metric_id()` 返回登记成功时保存的编号；登记失败会记录原因，
+但不改变数据库的启动结果。`KVDBManagerBuilder::new` 不登记，`KVDBManager::close` 不注销。
+`pi_db/trace` 转发 `pi-async-rt/trace`。宿主负责配置指标提供器（MeterProvider）并安排采集，
+不要在数据库的跟踪循环中同步等待宿主采集结果。
 
 上游接口和支持类型、名称/容量及本地运行时关闭合同见
 [pi-async-rt README（本地上游文档，核验源码 0.5.17）](../pi-async-rt/README.md#runtime-metrics)。
@@ -591,7 +573,7 @@ Provider，也不重复启动全局时钟。数据库指标与运行时指标是
 ## 表级整理边界
 
 `KVDBManager::ready_collect_table` 和 `collect_table` 是表存储维护入口，不属于事务 2PC，也不会
-追加根 WAL。缺表当前静默成功；Memory 的两个阶段都是 no-op；Meta/LogOrdered 的 ready 阶段
+追加根 WAL。仅在数据库仍接纳整理时，缺表静默成功；Memory 的两个阶段都是 no-op；Meta/LogOrdered 的 ready 阶段
 会 split 各自表日志，collect 阶段会整理只读日志；Btree 的 ready 阶段为 no-op，collect 阶段
 执行 redb 立即持久化提交和均衡整理（balanced compaction）。Btree 整理最多尝试三次，任意一次成功立即返回，
 只有前两次失败各同步等待一秒，第三次失败返回可恢复的 `Normal` 错误。LogWrite 当前不允许
@@ -664,7 +646,7 @@ TTL、冲突、WAL 解码、恢复、最终数据、版本回执、正确 ABI TS
 静态 E2 暂挂，不因本轮收口而变成生产可用能力。
 
 “主线验收完成”只表示所有公开组均已分类、支持域已有严格证据、禁止/暂挂/非目标域已有稳定
-说明，不表示损坏输入、路径 containment、graceful shutdown、collector Join、统一 dirty 隔离、
+说明。安全关闭（graceful shutdown）的范围见上方专节；该历史验收不表示损坏输入、路径 containment、统一 dirty 隔离、
 真实 Key 锁、事件标签和 DDL 完整 rollback 原子性已经实现。完整逐项矩阵、测试入口、性能与
 sanitizer 适用范围及保留问题见 `docs/PUBLIC_API_MAINLINE_ACCEPTANCE.md`；旧 `tests/test.rs`
 永远不进入新回归入口。

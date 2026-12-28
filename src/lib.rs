@@ -23,10 +23,12 @@
 //!
 //! 主库生产路径使用宿主传入的 `MultiTaskRuntime<()>`；外部注入不限制本库登记指标。
 //! 上游 `pi_async_rt::runtime_metrics::register_runtime_metrics` 接受运行时共享句柄，
-//! 同核心可追加观测名称并共用一个 ID。当前主库尚未调用该接口；本库的具体登记位置、
-//! 名称编号、ID 保存和失败策略待统一对齐，不得把“没有自建运行时”解释为“不能登记”。
+//! 同一核心可追加名称并共用编号。原生目标启用 `trace` 时在全部启动工作完成前登记，
+//! 登记失败只记录原因，不改变数据库的启动结果。共享运行时仍由宿主管理。
 //! 登记与最终注销责任必须分开：一次注销会撤销共享核心的全部观测名，不能由表、事务或
 //! 单个句柄 Drop 擅自触发；[`db::KVDBManager::close`] 也不是运行时排空或注销屏障。
+//! 该方法只关闭一个数据库实例（database instance），在返回等待对象（future）之前停止接纳新业务。
+//! 详细调用顺序和结果见 [安全关闭（graceful shutdown）](../README.md#manager-soft-close-boundary)。
 //! 既有 `trace` 循环只采集数据库指标；运行时指标由宿主使用同一链接库副本，在合法外部
 //! 线程采集。本库不初始化其 Provider、采集循环或全局时钟。版本、feature 和生命周期要求见
 //! [运行时指标登记与宿主责任](../README.md#runtime-metrics-registration-boundary)。
@@ -857,9 +859,8 @@ impl KVActionLog {
 ///
 /// 匹配的成功信号返回 `Ok(())`；UID 不匹配或 Fatal 非协议输入返回
 /// [`KVTableTrError`]。返回 `Ok(())` 只表示同步计数步骤完成，以及最后一个信号可能已成功
-/// 请求 runtime 投递后台任务；它不表示 logger 的异步 I/O 已经完成。后台任务投递结果和
-/// [`AsyncCommitLog::confirm`] 错误当前不会返回给调用方，错误仅记录日志，WAL 的最终物理状态
-/// 由 logger 决定。
+/// 请求 runtime 投递后台任务；它不表示 logger 的异步 I/O 已经完成。由数据库创建的确认器会把
+/// 投递失败或实际确认失败保存在本实例的关闭结果中；公开独立构造的确认器仍按原约定工作。
 ///
 /// 调用不是纯函数：它会原子修改共享计数，并可能分配/投递一个后台任务和执行根 WAL I/O。
 /// 同步路径不持有同步锁或异步锁、不等待 I/O，也不执行用户回调；时间复杂度和额外同步空间
@@ -915,6 +916,8 @@ pub struct KVDBCommitConfirm<
     Guid,                   //事务唯一id
     Option<Guid>,           //提交唯一id，只有需要持久化的事务，才分配提交唯一id
     AtomicUsize,            //事务提交确认的计数
+    Option<Arc<db::shutdown::CloseControl>>, //仅跟踪由数据库管理器创建的确认器
+    bool,                   //恢复时等待本实例 finish_replay 之后才执行实际确认
 )>);
 
 // SAFETY: 共享字段在构造后不再替换，唯一内部可变状态是 AtomicUsize；Log 的 trait
@@ -996,12 +999,18 @@ impl<
                tid: Guid,
                cid: Option<Guid>,
                count: usize) -> Self {
+        Self::managed(rt, commit_logger, tid, cid, count, None, false)
+    }
+
+    pub(crate) fn managed(rt: MultiTaskRuntime<()>, commit_logger: Log, tid: Guid, cid: Option<Guid>,
+                          count: usize, owner: Option<Arc<db::shutdown::CloseControl>>, replay: bool) -> Self {
         KVDBCommitConfirm(Arc::new((
             rt,
             commit_logger,
             tid,
             cid,
             AtomicUsize::new(count),
+            owner, replay,
         )))
     }
 
@@ -1015,8 +1024,8 @@ impl<
     }
 
     // 接受一个子表的最终持久化成功信号。先校验根事务/提交 UID，再以 SeqCst 原子递减
-    // 成功计数；最后一个信号异步投递根 WAL 确认。该函数不等待 logger I/O，且忽略 spawn
-    // 返回值。调用 count=0 实例或重复/超额调用会破坏计数假设，属于 FIND-CONFIRM-001 的
+    // 成功计数；最后一个信号异步投递根 WAL 确认。该函数不等待 logger I/O；管理器归属的确认器会检查投递结果。
+    // 调用 count=0 实例或重复/超额调用会破坏计数假设，属于 FIND-CONFIRM-001 的
     // 非协议输入；count=0 实例本身是空 WAL 提交所需的合法 inert 参数。
     // 正反向协议入口：docs/SEMANTIC_CONTRACTS.md#contract-confirm-success-only。
     #[inline(always)]
@@ -1031,8 +1040,18 @@ impl<
         if (self.0).4.fetch_sub(1, Ordering::SeqCst) <= 1 {
             // 所有持久化子表的成功信号均已到达，异步确认根 WAL；同步调用立即返回。
             let confirmer = self.clone();
-            let _ = (self.0).0.spawn(async move {
+            let work = self.0.5.as_ref().map(|db| db.track(db::shutdown::Group::Confirm));
+            let dispatch = (self.0).0.spawn(async move {
+                let _work = work;
                 let last = COMMITED_LEN.fetch_add(1, Ordering::Relaxed);
+                if confirmer.0.6 {
+                    if let Some(db) = &confirmer.0.5 {
+                        if !db.wait_replay().await { return; }
+                    }
+                }
+                let checkpoint = if confirmer.0.5.is_some() {
+                    confirmer.0.1.check_point_of(cid.clone()).await
+                } else { None };
                 //事务已确认提交
                 if let Err(e) = (confirmer.0)
                     .1
@@ -1040,6 +1059,15 @@ impl<
                     .await {
                     //提交日志的确认错误
                     warn!("Confirm commit log failed, transaction_uid: {:?}, commit_uid: {:?}, reason: {:?}", tid, cid, e);
+                    if let Some(db) = &confirmer.0.5 {
+                        let mut failure = db::shutdown::failure("根前导日志确认", e);
+                        failure.transaction_id = Some(tid.clone());
+                        failure.commit_id = Some(cid.clone());
+                        failure.checkpoint = checkpoint;
+                        db.record(failure);
+                    }
+                } else if let Some(db) = &confirmer.0.5 {
+                    db.confirmed(&cid);
                 }
                 #[cfg(feature = "log_table_debug")]
                 {
@@ -1053,6 +1081,14 @@ impl<
                     logger.log(event);
                 }
             });
+            if let (Some(db), Err(e)) = (&self.0.5, dispatch) {
+                let message = format!("投递根前导日志确认失败：{e}");
+                let mut failure = db::shutdown::failure("投递根前导日志确认", e);
+                failure.transaction_id = Some(self.0.2.clone());
+                failure.commit_id = self.0.3.clone();
+                db.record(failure);
+                return Err(KVTableTrError::new_transaction_error(ErrorLevel::Fatal, message));
+            }
         }
 
         Ok(())

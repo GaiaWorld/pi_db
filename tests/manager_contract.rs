@@ -12,11 +12,11 @@
 //! - `append_new_commit_log` 真实轮换 checkpoint，但不增加业务 WAL 计数；
 //! - listener 通道实际执行同步批量回调，回调清空事件后不会保留旧批次；
 //! - 无 listener 时报告请求返回 `ConnectionAborted`；
-//! - clone 共享软关闭状态，新事务立即被拒绝，但 close 前已创建或已注册的普通提交、可恢复
+//! - clone 共享安全关闭状态，新事务立即被拒绝，但 close 前已创建或已注册的普通提交、可恢复
 //!   冲突 rollback 和版本提交当前仍可完成，且持久化 Memory 的根 WAL 继续进入确认闭环。
 //!
-//! 最后一项只描述 `Q-CLOSE-001` / `FIND-CLOSE-001` 的当前实现，不是最终或最佳 shutdown
-//! 契约。Btree 非空 overlay 的长度风险由 `FIND-TABLE-002` 和后续表专项负责，本 target 只对
+//! 实际关闭结果还要求所有已受理的工作收尾。Btree 非空 overlay 的长度风险由
+//! `FIND-TABLE-002` 和后续表专项负责，本 target 只对
 //! 空 Btree 断言 `0`，不把错误折叠为 `0` 认可为正确设计。
 //!
 //! 被测入口：`pi_db::db::{KVDBManagerBuilder, KVDBManager}`。
@@ -52,6 +52,9 @@ use pi_guid::{Guid, GuidGen};
 use pi_sinfo::EnumType;
 use pi_store::commit_logger::{CommitLogger, CommitLoggerBuilder};
 
+#[path = "manager_contract/shutdown.rs"]
+mod shutdown;
+
 type TestResult<T = ()> = Result<T, String>;
 type RealDb = KVDBManager<usize, CommitLogger>;
 type RealTransaction = KVDBTransaction<usize, CommitLogger>;
@@ -84,7 +87,7 @@ fn test_manager_current_contract_matrix() {
         verify_removed_table_query_contract(&fixture).await?;
         verify_checkpoint_rotation(&fixture).await?;
         verify_no_listener_error(&rt, &root_path).await?;
-        verify_soft_close_contract(&fixture).await?;
+        verify_close_contract(&fixture).await?;
         Ok(())
     })
     .unwrap_or_else(|error| panic!("manager current contract matrix failed: {error}"));
@@ -585,12 +588,12 @@ async fn verify_no_listener_error(rt: &MultiTaskRuntime<()>, root: &Path) -> Tes
         &error.kind(),
         &ErrorKind::ConnectionAborted,
     )?;
-    fixture.db.close();
+    assert!(fixture.db.close(None).await.map_err(|e| e.to_string())?);
     Ok(())
 }
 
-/// 验证 close 的可观察软关闭行为，不把它扩大成完整 shutdown 保证。
-async fn verify_soft_close_contract(fixture: &Fixture) -> TestResult<()> {
+/// 验证先发起关闭、再办完已受理根，所有等待者共享终态。
+async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
     let ordinary_key = encode_usize(51_001);
     let ordinary_value = encode_usize(61_001);
     let rejected_value = encode_usize(61_002);
@@ -695,7 +698,8 @@ async fn verify_soft_close_contract(fixture: &Fixture) -> TestResult<()> {
         &3,
     )?;
 
-    fixture.db.clone().close();
+    let closing = fixture.db.clone().close(None);
+    assert!(matches!(fixture.db.close_status(), pi_db::db::CloseStatus::Closing));
     verify_management_queries_after_close(fixture, "Closing").await?;
     require(
         fixture
@@ -704,7 +708,7 @@ async fn verify_soft_close_contract(fixture: &Fixture) -> TestResult<()> {
             .is_none(),
         "close did not reject a new transaction",
     )?;
-    fixture.db.close();
+    assert!(!fixture.db.close(Some(Duration::ZERO)).await.map_err(|e| e.to_string())?);
 
     active
         .commit_modified(active_prepare)
@@ -802,7 +806,12 @@ async fn verify_soft_close_contract(fixture: &Fixture) -> TestResult<()> {
         &(confirmation_before + 1),
     )?;
 
-    fixture.db.close();
+    drop(observer);
+    assert!(closing.await.map_err(|e| e.to_string())?);
+    assert!(fixture.db.close(None).await.map_err(|e| e.to_string())?);
+    assert!(matches!(fixture.db.close_status(), pi_db::db::CloseStatus::Closed));
+    assert_eq!(fixture.logger.waiting_confirm_count().await, 0);
+    assert_eq!(fixture.logger.confirm_total_count(), fixture.logger.append_total_count());
     verify_management_queries_after_close(fixture, "Closed").await?;
     require(
         fixture
@@ -813,11 +822,21 @@ async fn verify_soft_close_contract(fixture: &Fixture) -> TestResult<()> {
     )
 }
 
-/// 管理查询不读取软关闭状态；Closing 和 Closed 都继续暴露同一 registry 当前值。
+/// 纯观察可读取原注册表，B 树表（B-tree table）统计不能再打开读事务。
 async fn verify_management_queries_after_close(
     fixture: &Fixture,
     phase: &str,
 ) -> TestResult<()> {
+    let table = Atom::from(BTREE);
+    assert_eq!(fixture.db.table_record_size(&table).await, None);
+    assert!(fixture.db.is_exist(&table).await);
+    assert!(fixture.db.query_with_version(table.clone(), encode_usize(1)).await.is_err());
+    assert_eq!(fixture.db.ready_collect_table(&table).await.unwrap_err().kind(), ErrorKind::NotConnected);
+    assert_eq!(fixture.db.collect_table(&table).await.unwrap_err().kind(), ErrorKind::NotConnected);
+    assert_eq!(fixture.db.append_new_commit_log().await.unwrap_err().kind(), ErrorKind::NotConnected);
+    assert_eq!(fixture.db.report_transaction_info().await.unwrap_err().kind(), ErrorKind::NotConnected);
+    #[cfg(target_os = "linux")]
+    assert!(!fixture.db.cleanup_buffer_after_collect_table());
     expect_eq(
         &format!("{phase} Meta path derivation"),
         &fixture.db.tables_meta_path(),
@@ -934,7 +953,7 @@ fn encode_usize(value: usize) -> Binary {
 ///
 /// 指标 API 分开暴露两个计数，直接各读一次可能撞上转移中间态。这里仅在确认累计值前后
 /// 一致时接受夹在中间的 waiting 读数，从而得到某一稳定瞬间的守恒总量；不等待队列清空，
-/// 也不把 Manager 的软关闭语义扩大成 graceful shutdown。
+/// 真正等待关闭后的确认数量另行独立断言。
 async fn confirmation_accounting_snapshot(logger: &CommitLogger) -> TestResult<usize> {
     let deadline = Instant::now() + OBSERVATION_TIMEOUT;
     loop {

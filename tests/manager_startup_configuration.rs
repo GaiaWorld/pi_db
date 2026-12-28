@@ -110,7 +110,7 @@ fn test_manager_startup_key_version_ttl_configuration_contract() {
             "disabled TTL replaced a cached first-observation version",
         )?;
         assert_no_transaction_or_wal_side_effects(&manager, &logger).await?;
-        db.close();
+        assert!(db.close(None).await.map_err(|e| e.to_string())?);
         Ok(())
     })
     .unwrap_or_else(|error| panic!("manager startup configuration contract failed: {error}"));

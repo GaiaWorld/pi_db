@@ -20,6 +20,10 @@
 mod close;
 pub use self::close::{CloseError, CloseFailure, CloseStatus};
 
+#[path = "db_shutdown.rs"]
+pub(crate) mod shutdown;
+use self::shutdown::{CloseControl, Group, RootLease};
+
 use std::mem::swap;
 use std::time::{Duration, Instant};
 use std::convert::TryInto;
@@ -51,7 +55,7 @@ use pi_atom::Atom;
 use pi_bon::{WriteBuffer, ReadBuffer, Encode, Decode, ReadBonErr};
 use pi_guid::Guid;
 use pi_async_rt::{lock::spin_lock::SpinLock,
-                  rt::{AsyncRuntime, AsyncValue,
+                  rt::{AsyncRuntime,
                        multi_thread::MultiTaskRuntime}};
 #[cfg(all(feature = "trace", not(target_arch = "wasm32")))]
 use pi_async_rt::runtime_metrics::{register_runtime_metrics, RuntimeMetricId};
@@ -108,21 +112,6 @@ pub(crate) const DEFAULT_DB_TABLES_META_DIR: &str = ".tables_meta";
 ///
 const DEFAULT_DB_TABLES_DIR: &str = ".tables";
 
-///
-/// 数据库未启动状态
-///
-const DB_UNSTARTUP_STATUS: u64 = 0;
-
-///
-/// 数据库正在初始化状态
-///
-const DB_INITING_STATUS: u64 = 1;
-
-///
-/// 数据库已初始化状态
-///
-const DB_INITED_STATUS: u64 = 2;
-
 /// 根事务当前选择的业务协议。
 ///
 /// Schema Meta 子节点不构成第四种协议；它可在 Unselected 阶段预先建立，并随之后唯一选择的
@@ -146,16 +135,6 @@ impl RootTransactionProtocol {
         }
     }
 }
-
-///
-/// 数据库正在关闭状态
-///
-const DB_CLOSEING_STATUS: u64 = 3;
-
-///
-/// 数据库已关闭状态
-///
-const DB_CLOSED_STATUS: u64 = 4;
 
 ///
 /// 启动数据库的源
@@ -383,6 +362,9 @@ pub struct KVDBManagerBuilder<
     key_version_ttl:    Duration,
     /// TTL 开启时的固定扫描间隔；TTL 关闭时包括 ZERO 在内均被忽略。
     key_version_ttl_poll_interval: Duration,
+    // 仅供测试把真实监听回调安排在发布前；生产构建没有字段、等待或旁路。
+    #[cfg(test)]
+    before_running: Option<(Sender<KVDBManager<C, Log>>, Receiver<()>)>,
 }
 
 /*
@@ -416,6 +398,8 @@ impl<
             tables_path,
             key_version_ttl: DEFAULT_KEY_VERSION_TTL,
             key_version_ttl_poll_interval: DEFAULT_KEY_VERSION_TTL_POLL_INTERVAL,
+            #[cfg(test)]
+            before_running: None,
         }
     }
 
@@ -533,7 +517,7 @@ impl<
         let tables_path = self.tables_path;
         let tables = Arc::new(RwLock::new(XHashMap::default()));
         let (key_versions, key_version_ttl_receiver) = KeyVersionRegistry::new(key_version_config);
-        let status = AtomicU64::new(DB_INITING_STATUS);
+        let close = CloseControl::new();
         let (notifier, listener) = if db_event_listener.is_some() {
             let (notifier, listener) = unbounded();
             (Some(notifier), Some(listener))
@@ -548,7 +532,7 @@ impl<
             tables_path,
             tables,
             key_versions,
-            status,
+            close,
             listener,
             notifier,
             #[cfg(feature = "trace")]
@@ -557,12 +541,15 @@ impl<
             runtime_metric_id: OnceLock::new(),
         };
         let db_mgr = KVDBManager(Arc::new(inner));
+        let _startup = shutdown::Startup(db_mgr.0.close.clone());
+        let notifier = db_mgr.0.notifier.clone();
+        db_mgr.0.close.arm(&db_mgr.0.rt, db_mgr.0.tr_mgr.commit_logger(), move || { if let Some(tx) = notifier { tx.close(); } })?;
 
         // 加载并注册元信息表。MetaTable::new 当前没有 Result 通道，底层日志 open/load 失败会
         // panic，而不是沿 startup 的 IOResult 返回；这是 FIND-CTOR-001 的非最终错误边界。
         let meta_table_name = Atom::from(DEFAULT_DB_TABLES_META_DIR);
         let meta_table: MetaTable<C, Log> =
-            MetaTable::new(db_mgr.0.rt.clone(),
+            MetaTable::new_with_owner(db_mgr.0.rt.clone(),
                            db_mgr.tables_meta_path().to_path_buf(),
                            meta_table_name.clone(),
                            512 * 1024 * 1024,
@@ -572,7 +559,7 @@ impl<
                            true,
                            16 * 1024 * 1024,
                            60 * 1000,
-                           db_mgr.0.notifier.clone()).await;
+                           db_mgr.0.notifier.clone(), Some(&db_mgr.0.close)).await;
         let meta_versions = db_mgr.0.key_versions.create_table_versions();
         db_mgr.0.key_versions.install(meta_table_name.clone(), meta_versions.clone());
         db_mgr.0.tables.write().await.insert(meta_table_name.clone(),
@@ -650,7 +637,6 @@ impl<
                 enable_accelerated_repair
             ).await {
                 //加载指定的表失败，则立即返回错误原因
-                db_mgr.0.status.store(DB_UNSTARTUP_STATUS, Ordering::SeqCst);
                 return Err(Error::new(ErrorKind::Other,
                                       format!("Load table failed, tables_path: {:?}, reason: {:?}",
                                               db_mgr.tables_path(),
@@ -665,7 +651,6 @@ impl<
                 enable_accelerated_repair
             ).await {
                 //加载指定的表失败，则立即返回错误原因
-                db_mgr.0.status.store(DB_UNSTARTUP_STATUS, Ordering::SeqCst);
                 return Err(Error::new(ErrorKind::Other,
                                       format!("Load table failed, tables_path: {:?}, reason: {:?}",
                                               db_mgr.tables_path(),
@@ -704,7 +689,7 @@ impl<
 
         // repair 期间产生的版本只服务内部恢复，不得暴露给启动后的外部缓存。
         db_mgr.0.key_versions.clear_records();
-        db_mgr.0.key_versions.start_ttl_task(db_mgr.0.rt.clone(), key_version_ttl_receiver);
+        db_mgr.0.key_versions.start_ttl_task(db_mgr.0.rt.clone(), key_version_ttl_receiver, &db_mgr.0.close)?;
 
         if let Some(mut handle) = db_event_listener {
             //指定了数据库事件监听器
@@ -717,7 +702,16 @@ impl<
                 .clone();
 
 
-            let _ = db_mgr.0.rt.spawn(async move {
+            let listener_work = db_mgr.0.close.track(Group::Listener);
+            db_mgr.0.rt.spawn(async move {
+                let _listener_work = listener_work;
+                let deliver = |handle: &mut F, events: &mut Vec<KVDBEvent<Guid>>| {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                        handle(&db_mgr_copy, &db_mgr_copy.0.tr_mgr, events))).is_err() {
+                        db_mgr_copy.0.close.record(shutdown::failure("事件回调", Error::other("监听回调异常退出，未能确认本批全部交付")));
+                        false
+                    } else { true }
+                };
                 let mut events = Vec::with_capacity(3072);
                 loop {
                     let mut try_count = 5usize;
@@ -727,6 +721,9 @@ impl<
                             //有事件
                             try_count = 5; //重置重试次数
                             events.push(event);
+                        } else if listener.is_closed() && listener.is_empty() {
+                            if !events.is_empty() { deliver(&mut handle, &mut events); }
+                            return;
                         } else {
                             //无事件
                             if try_count > 0 {
@@ -744,7 +741,7 @@ impl<
                             if events.len() > 0 {
                                 //有待处理的事件，则立即处理
                                 try_count = 5; //重置重试次数
-                                handle(&db_mgr_copy, &db_mgr_copy.0.tr_mgr, &mut events);
+                                if !deliver(&mut handle, &mut events) { return; }
                                 break;
                             } else {
                                 //没有待处理的事件，则等待
@@ -759,10 +756,10 @@ impl<
 
                     if events.len() > 0 {
                         //有待处理的事件，则立即处理
-                        handle(&db_mgr_copy, &db_mgr_copy.0.tr_mgr, &mut events);
+                        if !deliver(&mut handle, &mut events) { return; }
                     }
                 }
-            });
+            })?;
         }
 
         //启动跟踪系统
@@ -770,13 +767,13 @@ impl<
         {
             let rt_copy = db_mgr.0.rt.clone();
             let db_mgr_copy = db_mgr.clone();
-            let _ = db_mgr.0.rt.spawn(async move {
+            let tracing_work = db_mgr.0.close.track(Group::Workers);
+            db_mgr.0.rt.spawn(async move {
+                let _tracing_work = tracing_work;
                 loop_tracing(rt_copy, db_mgr_copy, 15000).await;
-            });
+            })?;
         }
 
-        db_mgr.0.status.store(DB_INITED_STATUS, Ordering::SeqCst); //设置数据库状态为已初始化
-        info!("Startup db succeeded");
 
         //在Linux下启动完成后清理一次内存
         #[cfg(target_os = "linux")]
@@ -803,6 +800,13 @@ impl<
             });
         }
 
+        #[cfg(test)]
+        if let Some((entered, resume)) = self.before_running {
+            entered.send(db_mgr.clone()).await.map_err(|_| Error::other("启动测试端已离开"))?;
+            resume.recv().await.map_err(Error::other)?;
+        }
+        info!("Startup db succeeded");
+        db_mgr.0.close.running();
         Ok(db_mgr)
     }
 }
@@ -811,18 +815,17 @@ impl<
 ///
 /// clone 只增加内部 [`Arc`] 强引用，所有 clone 共享表注册表、关闭状态、事务管理器、根 WAL、
 /// listener 通道和 runtime。句柄被 drop 不等于数据库关闭：表 collector、listener 和 runtime
-/// 任务可能继续持有 manager/table 引用；[`Self::close`] 也只是立即禁止新事务的软关闭标记，
-/// 不等待数据文件、WAL 确认、后台任务或文件句柄释放。完整边界见
-/// `docs/SEMANTIC_CONTRACTS.md#q-close-001` 和 `FIND-LIFE-001`。
+/// 任务可能继续持有实例；[`Self::close`] 在调用时拒绝新工作，等待其返回结果才能确认已收尾。
+/// 根前导日志（WAL）、事件和文件的边界见 [安全关闭（graceful shutdown）](../README.md#manager-soft-close-boundary)。
 ///
-/// 管理器允许跨线程共享；各表注册变更通过异步 `RwLock`，状态通过原子变量，事务和 logger
+/// 管理器允许跨线程共享；各表注册变更通过异步 `RwLock`，关闭状态通过每实例短临界区，事务和 logger
 /// 的并发安全依赖各自公开契约。真实管理 API 矩阵见 `tests/manager_contract.rs`。
 pub struct KVDBManager<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 >(Arc<InnerKVDBManager<C, Log>>);
 
-// SAFETY: manager 只移动一个 Arc。Inner 中 registry 使用 async RwLock，状态使用 AtomicU64，
+// SAFETY: manager 只移动一个 Arc。Inner 中 registry 使用 async RwLock，关闭状态由每实例短临界区保护，
 // channel/runtime/Transaction2PcManager/AsyncCommitLog 均由其类型契约提供跨线程同步；路径在
 // 构造后只读。C 不以裸值直接存入 manager，而只出现在已要求 Send 的事务依赖类型中。
 unsafe impl<
@@ -866,7 +869,7 @@ impl<
     /// 借用内部 Meta 表目录。
     ///
     /// 路径固定为 `db_path/.tables_meta`，启动成功时应已存在；它是 Meta 表数据目录，不是
-    /// 根 WAL 目录。返回借用不转移所有权，O(1)、无锁、无分配和无 I/O；软关闭不改变路径。
+    /// 根 WAL 目录。返回借用不转移所有权，O(1)、无锁、无分配和无 I/O；关闭不改变路径。
     pub fn tables_meta_path(&self) -> &Path {
         &self.0.tables_meta_path
     }
@@ -875,7 +878,7 @@ impl<
     ///
     /// 路径固定为 `db_path/.tables`。Memory 表即使 `persistence=true` 也没有该目录下的数据
     /// 文件；该标志只使动作进入根 WAL。返回借用为 O(1)、只读、无锁、无分配和无 I/O；
-    /// 软关闭不改变路径。
+    /// 关闭不改变路径。
     pub fn tables_path(&self) -> &Path {
         &self.0.tables_path
     }
@@ -912,8 +915,7 @@ impl<
     /// `None`。创建本身不会分配事务 UID、注册 active transaction 或写 WAL；普通
     /// [`KVDBTransaction::prepare_modified`] / [`KVDBTransaction::prepare_modified_conflicts`]
     /// 或版本 [`KVDBTransaction::prepare_with_version`] 才按各自协议进入首次 start/prepare。
-    /// 在 close 前已经创建的句柄当前仍可继续 prepare/commit，这是软关闭边界而不是
-    /// graceful shutdown 保证。
+    /// 已取得的根可按原协议继续；关闭会等它终结或释放，并等已进入的操作完成。
     ///
     /// 根事务是否需要持久化由实际触达且需要持久化的写子事务决定。函数为摊销 O(1)，会分配
     /// Arc 和空的子事务 map/list，不执行文件 I/O、不 await；句柄反向持有 manager clone，因而
@@ -925,11 +927,7 @@ impl<
                        is_writable: bool,
                        prepare_timeout: u64,
                        commit_timeout: u64) -> Option<KVDBTransaction<C, Log>> {
-        let status = self.0.status.load(Ordering::Relaxed);
-        if status != DB_INITING_STATUS && status != DB_INITED_STATUS {
-            //当前数据库状态不允许创建键值对数据库的根事务，则立即返回空
-            return None;
-        }
+        let lease = RootLease::new(self.0.close.admit()?);
 
         let tid = SpinLock::new(None);
         let cid = SpinLock::new(None);
@@ -939,6 +937,7 @@ impl<
         let db_mgr = self.clone();
 
         let inner = InnerRootTransaction {
+            lease,
             source,
             tid,
             cid,
@@ -954,7 +953,9 @@ impl<
             version_context: SpinLock::new(None),
         };
 
-        let transaction = KVDBTransaction::RootTr(RootTransaction(Arc::new(inner)));
+        let inner = Arc::new(inner);
+        let owner = Arc::new(RootOwner(inner.clone()));
+        let transaction = KVDBTransaction::RootTr(RootTransaction(inner, Some(owner)));
         // 创建指标的线性化点必须位于完整对象构造之后、Some 返回之前。状态拒绝的 None 路径
         // 不计数；关闭由最后一个 InnerRootTransaction owner 的 trace-only Drop 配平。
         #[cfg(feature = "trace")]
@@ -977,33 +978,23 @@ impl<
     /// 与链接到的 libc 实现兼容；本 API 不应在时延敏感热路径频繁调用。
     #[cfg(target_os = "linux")]
     pub fn cleanup_buffer_after_collect_table(&self) -> bool {
+        let Some(_work) = self.0.close.admit() else { return false; };
         match unsafe { malloc_trim(0) } {
             0 => false,
             _ => true,
         }
     }
 
-    /// 设置共享 manager 的软关闭状态并立即禁止创建新事务。
-    ///
-    /// 若两阶段管理器当前没有已注册事务，状态直接设为 Closed；否则设为 Closing。所有 clone
-    /// 立即观察同一关闭结果，重复调用不会重新开放数据库。调用无返回值，不等待活跃事务、
-    /// 子表异步持久化、根 WAL 确认、collector/listener 退出或文件句柄释放，也不取消 close 前
-    /// 已创建但尚未 prepare 的事务句柄。close 前已经进入 Prepared 的普通/版本事务仍可提交；
-    /// close 前已经进入可恢复失败状态的普通事务仍可 rollback；这些终结路径会正常注销事务，
-    /// 需要根 WAL 的提交也仍按原确认链推进。最后一个 active transaction 完成后当前没有自动
-    /// 把 Closing 推进为 Closed；再次调用本方法才会重写状态。
-    ///
-    /// 这是 `Q-CLOSE-001` / `FIND-CLOSE-001` 记录的当前实现，不是最终或最佳 shutdown API。
-    /// 操作为 O(1)，读取事务 registry 长度并原子写状态，不执行文件 I/O、不 await、不调用
-    /// 用户回调。真实边界由 `tests/manager_contract.rs` 验证。
-    pub fn close(&self) {
-        if self.0.tr_mgr.transaction_len() == 0 {
-            //如果当前事务管理器没有任何正在执行的事务，则设置数据库状态为已关闭
-            self.0.status.store(DB_CLOSED_STATUS, Ordering::SeqCst);
-        } else {
-            //如果当前事务管理器还有任何正在执行的事务，则设置数据库状态为正在状态
-            self.0.status.store(DB_CLOSEING_STATUS, Ordering::SeqCst);
-        }
+    /// 同步读取本实例的关闭状态（close status）；不访问文件，副本共享同一状态。
+    pub fn close_status(&self) -> CloseStatus { self.0.close.status() }
+
+    /// 发起本实例唯一的一轮安全关闭（graceful shutdown），或等待已经发起的同一轮。
+    /// 调用即停止受理新业务。启动未完成时立即固定为初始化错误，不预约关闭。
+    /// `None` 等到终态；零时长只看调用当时；正时长从调用时起算，要求宿主启用定时器。
+    /// `Ok(false)` 只表示本次等待到期；放弃等待不会取消关闭。持有未完成工作的调用者
+    /// 应先发起、完成或释放自己的工作，再等待；同步回调不能等它自己返回。
+    pub fn close(&self, wait: Option<Duration>) -> impl std::future::Future<Output=Result<bool, CloseError>> + Send + 'static {
+        self.0.close.request(self.0.rt.clone(), wait)
     }
 
     /// 无锁读取根事务对象 created/closed 累计值；只供 tracing loop 差量采集。
@@ -1041,6 +1032,7 @@ impl<
                                     table: Atom,
                                     key: Binary)
         -> Result<(Option<Binary>, Version), KVTableTrError> {
+        let _work = self.0.close.admit().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "数据库正在关闭或已关闭"))?;
         // 只在 trace 构建中持有两个原子的借用；所有 `?`、取消和 unwind 都由 guard Drop 归入
         // failure，不改变原错误返回、数据/版本读取顺序或默认构建热路径。
         #[cfg(feature = "trace")]
@@ -1297,7 +1289,7 @@ impl<
     /// 调用持 registry 异步读锁并进入表内同步锁；Btree 还可能在 runtime worker 上执行同步
     /// 文件支持读取，复杂度约 O(c log d)，c 为 cache key 数、d 为 redb 记录数。其它表通常
     /// 为 O(1)。结果是调用时观察值，不与外部事务建立原子快照。查询不校验名称或 manager
-    /// 状态；未注册名称返回 `None`，Closing/Closed 后仍可读取。
+    /// 状态；未注册名称返回 `None`。B 树表从关闭开始返回 `None`，不再打开读事务。
     pub async fn table_record_size(&self, table_name: &Atom) -> Option<usize> {
         match self.0.tables.read().await.get(table_name).map(|registered| &registered.table) {
             None => None,
@@ -1314,6 +1306,7 @@ impl<
                 Some(table.len())
             },
             Some(KVDBTable::BtreeOrdTab(table)) => {
+                let _work = self.0.close.admit()?;
                 Some(table.len())
             },
         }
@@ -1390,8 +1383,9 @@ impl<
     /// `tests/root_wal_checkpoint_rotation.rs` 验证；完整契约见
     /// `docs/ROOT_WAL_CHECKPOINT_ROTATION_BUG.md#bug-root-wal-checkpoint-acceptance`。
     pub async fn append_new_commit_log(&self) -> IOResult<usize> {
+        let work = self.0.close.admit().ok_or_else(|| Error::new(ErrorKind::NotConnected, "数据库正在关闭或已关闭"))?;
         let commit_logger = self.0.tr_mgr.commit_logger();
-        commit_logger.append_check_point().await
+        work.run(&self.0.rt, async move { commit_logger.append_check_point().await }).await
     }
 
     /// 调用表实现的整理准备阶段。
@@ -1406,6 +1400,13 @@ impl<
     /// 成功路径由 `tests/manager_table_maintenance.rs` 验证；完整范围见
     /// `docs/MANAGER_TABLE_MAINTENANCE_ACCEPTANCE.md#manager-table-maintenance-index`。
     pub async fn ready_collect_table(&self, table_name: &Atom) -> IOResult<()> {
+        let work = self.0.close.admit().ok_or_else(|| Error::new(ErrorKind::NotConnected, "数据库正在关闭或已关闭"))?;
+        let db = self.clone();
+        let name = table_name.clone();
+        work.run(&self.0.rt, async move { db.ready_collect_admitted(&name).await }).await
+    }
+
+    async fn ready_collect_admitted(&self, table_name: &Atom) -> IOResult<()> {
         match self.0.tables.read().await.get(table_name).map(|registered| &registered.table) {
             None => (),
             Some(KVDBTable::MetaTab(table)) => {
@@ -1452,6 +1453,13 @@ impl<
     /// 该方法有文件副作用且不保证幂等。整理前后逻辑数据、表统计、根 WAL 和 data-only 冷启动
     /// 门禁由 `tests/manager_table_maintenance.rs` 验证。
     pub async fn collect_table(&self, table_name: &Atom) -> IOResult<()> {
+        let work = self.0.close.admit().ok_or_else(|| Error::new(ErrorKind::NotConnected, "数据库正在关闭或已关闭"))?;
+        let db = self.clone();
+        let name = table_name.clone();
+        work.run(&self.0.rt, async move { db.collect_admitted(&name).await }).await
+    }
+
+    async fn collect_admitted(&self, table_name: &Atom) -> IOResult<()> {
         match self.0.tables.read().await.get(table_name).map(|registered| &registered.table) {
             None => (),
             Some(KVDBTable::MetaTab(table)) => {
@@ -1496,6 +1504,7 @@ impl<
     /// 顺序。基础投递由 `tests/manager_contract.rs` 验证，3072 边界和真实 collector payload
     /// 由 `tests/manager_listener_contract.rs` 验证。
     pub async fn report_transaction_info(&self) -> IOResult<()> {
+        let _work = self.0.close.admit().ok_or_else(|| Error::new(ErrorKind::NotConnected, "数据库正在关闭或已关闭"))?;
         if let Some(notifier) = self.0.notifier.as_ref() {
             if let Err(e) = notifier.send(KVDBEvent::ReportTrInfo).await {
                 Err(Error::new(ErrorKind::ConnectionAborted,
@@ -1690,7 +1699,7 @@ impl<
                     let _ = sender.send(Err(Error::new(ErrorKind::Other, format!("Repair db failed, transaction_uid: {:?}, commit_uid: {:?}, reason: get db transaction error", transaciton_uid, commit_uid_copy))));
                 }
             }.boxed();
-            let _ = db_mgr.0.rt.spawn(boxed);
+            db_mgr.0.rt.spawn(boxed)?;
 
             // 这里等待的是刚投递到 db runtime 的 repair task。若 callback 本身占用同一 runtime
             // 的最后一个 worker，任务无法首次 poll，形成确定性活性等待；外部线程驱动 startup 时
@@ -1722,6 +1731,7 @@ impl<
 
         //所有未确认的提交日志已完成重播，则立即返回数据库修复成功
         let _ = self.0.tr_mgr.finish_replay().await?; //通知事务管理器，已完成重播
+        self.0.close.replay_finished();
 
         // for table in tables.lock().await.keys() {
         //     if let Some(KVDBTable::BtreeOrdTab(tab)) = self.get_table(table).await {
@@ -1746,7 +1756,7 @@ struct InnerKVDBManager<
     tables_path:        PathBuf,                                        //数据库表文件所在目录的路径
     tables:             Arc<RwLock<XHashMap<Atom, RegisteredTable<C, Log>>>>, //数据表及其精确版本状态
     key_versions:       KeyVersionRegistry,                             //数据库唯一的全局 Key 版本注册表
-    status:             AtomicU64,                                      //数据库状态
+    close:              Arc<CloseControl>,                              //本实例的受理、排空和关闭结果
     listener:           Option<Receiver<KVDBEvent<Guid>>>,              //数据库事件监听器
     notifier:           Option<Sender<KVDBEvent<Guid>>>,                //数据库事件通知器
     #[cfg(feature = "trace")]
@@ -2620,6 +2630,7 @@ impl<
     pub async fn table_meta(&self, name: Atom) -> Option<KVTableMeta> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter()?;
                 tr.table_meta(name).await
             },
             _ => panic!("Get table meta failed, reason: invalid root transaction"),
@@ -2657,6 +2668,7 @@ impl<
                                            enable_accelerated_repair: bool) -> IOResult<()> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.create_table_with_options(
                     name,
                     meta,
@@ -2679,6 +2691,7 @@ impl<
                               enable_accelerated_repair: bool) -> IOResult<()> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.create_table(
                     name,
                     meta,
@@ -2702,6 +2715,7 @@ impl<
     {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.create_multiple_tables(
                     table_metas,
                     is_checksum,
@@ -2719,6 +2733,7 @@ impl<
                                             enable_accelerated_repair: bool) -> IOResult<()> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.repair_create_table(name, meta, enable_accelerated_repair).await
             },
             _ => panic!("Create table failed, reason: invalid root transaction"),
@@ -2800,6 +2815,7 @@ impl<
     pub async fn remove_table(&self, name: Atom) -> IOResult<()> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.remove_table(name).await
             },
             _ => panic!("Remove table failed, reason: invalid root transaction"),
@@ -2815,6 +2831,7 @@ impl<
     pub(crate) async fn repair_remove_table(&self, name: Atom) -> IOResult<()> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| Error::new(ErrorKind::NotConnected, "根事务已终结"))?;
                 tr.repair_remove_table(name).await
             },
             _ => panic!("Remove table failed, reason: invalid root transaction"),
@@ -2848,6 +2865,7 @@ impl<
                              table_kv_list: Vec<TableKV>) -> Vec<Option<Binary>> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let Some(_op) = tr.0.lease.enter() else { return vec![None; table_kv_list.len()]; };
                 tr.dirty_query(table_kv_list).await
             },
             _ => panic!("Query by dirty db failed, reason: invalid root transaction"),
@@ -2873,6 +2891,7 @@ impl<
                        table_kv_list: Vec<TableKV>) -> Vec<Option<Binary>> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let Some(_op) = tr.0.lease.enter() else { return vec![None; table_kv_list.len()]; };
                 tr.query(table_kv_list).await
             },
             _ => panic!("Query db failed, reason: invalid root transaction"),
@@ -2900,6 +2919,7 @@ impl<
                               table_kv_list: Vec<TableKV>) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.dirty_upsert(table_kv_list).await
             },
             _ => panic!("Upsert db failed, reason: invalid root transaction"),
@@ -2933,6 +2953,7 @@ impl<
                         table_kv_list: Vec<TableKV>) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.upsert(table_kv_list).await
             },
             _ => panic!("Upsert db failed, reason: invalid root transaction"),
@@ -2961,6 +2982,7 @@ impl<
                         -> Result<Vec<Option<Binary>>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.dirty_delete(table_kv_list).await
             },
             _ => panic!("Delete db failed, reason: invalid root transaction"),
@@ -2989,6 +3011,7 @@ impl<
                         -> Result<Vec<Option<Binary>>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.delete(table_kv_list).await
             },
             _ => panic!("Delete db failed, reason: invalid root transaction"),
@@ -3021,9 +3044,11 @@ impl<
                           -> Option<BoxStream<'a, Binary>> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter()?;
                 tr.keys(table_name,
                         key,
-                        descending).await
+                        descending).await.map(|stream|
+                    shutdown::track_stream(stream, tr.0.db_mgr.0.close.track(Group::Work)))
             },
             _ => panic!("Get db keys failed, table: {:?}, key: {:?}, descending: {:?}, reason: invalid root transaction", table_name.as_str(), key, descending),
         }
@@ -3040,9 +3065,11 @@ impl<
                             descending: bool) -> Option<BoxStream<'a, (Binary, Binary)>> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter()?;
                 tr.values(table_name,
                           key,
-                          descending).await
+                          descending).await.map(|stream|
+                    shutdown::track_stream(stream, tr.0.db_mgr.0.close.track(Group::Work)))
             },
             _ => panic!("Get db values failed, table: {:?}, key: {:?}, descending: {:?}, reason: invalid root transaction", table_name.as_str(), key, descending)
         }
@@ -3076,6 +3103,7 @@ impl<
                           key: Binary) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.lock_key(table_name, key).await
             },
             _ => panic!("Lock table key failed, table: {:?}, key: {:?}, reason: invalid root transaction", table_name.as_str(), key),
@@ -3094,6 +3122,7 @@ impl<
                             key: Binary) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.unlock_key(table_name, key).await
             },
             _ => panic!("Unlock table key failed, table: {:?}, key: {:?}, reason: invalid root transaction", table_name.as_str(), key),
@@ -3138,6 +3167,7 @@ impl<
     pub async fn prepare_modified(&self) -> Result<Vec<u8>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.prepare_modified().await
             },
             _ => panic!("Prepare modified db failed, reason: invalid root transaction"),
@@ -3178,6 +3208,7 @@ impl<
     pub async fn prepare_modified_conflicts(&self) -> Result<Vec<u8>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.prepare_modified_conflicts().await
             },
             _ => panic!("Prepare conflicts db failed, reason: invalid root transaction"),
@@ -3209,6 +3240,7 @@ impl<
         -> Result<Vec<u8>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 #[cfg(feature = "trace")]
                 let metric_guard = tr
                     .0
@@ -3235,7 +3267,10 @@ impl<
                                          write_set: Vec<TableKV>)
         -> Result<Vec<u8>, KVTableTrError> {
         match self {
-            KVDBTransaction::RootTr(tr) => tr.prepare_recorded(write_set).await,
+            KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
+                tr.prepare_recorded(write_set).await
+            },
             _ => Err(KVTableTrError::new_transaction_error(
                 ErrorLevel::Normal,
                 "Prepare recorded failed, reason: root transaction required")),
@@ -3282,6 +3317,7 @@ impl<
                                  prepare_output: Vec<u8>) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.commit_modified(prepare_output).await
             },
             _ => panic!("Commit modified db failed, reason: invalid root transaction"),
@@ -3303,6 +3339,7 @@ impl<
         -> Result<Vec<TableKeyVersion>, KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 #[cfg(feature = "trace")]
                 let metric_guard = tr
                     .0
@@ -3351,6 +3388,7 @@ impl<
     pub async fn rollback_modified(&self) -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.rollback_modified().await
             },
             _ => panic!("Rollback modified db failed, reason: invalid root transaction"),
@@ -3363,6 +3401,7 @@ impl<
                            -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.prepare_repair(transaction_uid).await
             },
             _ => panic!("Repair prepare modified db failed, reason: invalid root transaction"),
@@ -3377,6 +3416,7 @@ impl<
         -> Result<(), KVTableTrError> {
         match self {
             KVDBTransaction::RootTr(tr) => {
+                let _op = tr.0.lease.enter().ok_or_else(|| KVTableTrError::new_transaction_error(ErrorLevel::Normal, "根事务已终结"))?;
                 tr.commit_repair(transaction_uid,
                                  commit_uid,
                                  prepare_output).await
@@ -3459,7 +3499,26 @@ impl<
 pub struct RootTransaction<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
->(Arc<InnerRootTransaction<C, Log>>);
+>(Arc<InnerRootTransaction<C, Log>>, Option<Arc<RootOwner<C, Log>>>);
+
+// 只有应用句柄持有此项。上游登记副本不能把已经失联的根误算为仍有调用者。
+struct RootOwner<C: Clone + Send + 'static, Log: AsyncCommitLog<C=C, Cid=Guid>>(Arc<InnerRootTransaction<C, Log>>);
+
+impl<C: Clone + Send + 'static, Log: AsyncCommitLog<C=C, Cid=Guid>> Drop for RootOwner<C, Log> {
+    fn drop(&mut self) {
+        let root = &self.0;
+        use Transaction2PcStatus::*;
+        let status = root.status.lock().clone();
+        if matches!(status, LogCommiting) { root.db_mgr.0.close.unproven_io(); }
+        if !root.lease.ended() && !matches!(status, Start | InitFailed | Commited | Rollbacked) {
+            let mut failure = shutdown::failure("根事务失联", Error::other(format!("最后一个业务句柄已释放，事务状态为 {status:?}")));
+            failure.transaction_id = root.tid.lock().clone();
+            failure.commit_id = root.cid.lock().clone();
+            root.db_mgr.0.close.record(failure);
+        }
+        root.lease.end();
+    }
+}
 
 // SAFETY: InnerRootTransaction 的可变 UID/status/子事务容器由 SpinLock 保护，协议和持久化
 // 标志分别由 AtomicU8/AtomicBool 保护，其余字段构造后只读；manager 自身满足 Send。移动
@@ -3708,6 +3767,8 @@ impl<
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > RootTransaction<C, Log> {
     #[inline]
+    fn framework_copy(&self) -> Self { Self(self.0.clone(), None) }
+
     fn protocol(&self) -> RootTransactionProtocol {
         RootTransactionProtocol::from_u8(self.0.protocol.load(Ordering::Acquire))
     }
@@ -4441,7 +4502,7 @@ impl<
                 if let CreateTableOptions::LogOrdTab(log_file_limit, block_limit, load_buf_len) = options.clone() {
                     //有序日志表的选项
                     let table =
-                        LogOrderedTable::new(self.0.db_mgr.0.rt.clone(),
+                        LogOrderedTable::new_with_owner(self.0.db_mgr.0.rt.clone(),
                                              table_path,
                                              name.clone(),
                                              log_file_limit,
@@ -4451,7 +4512,7 @@ impl<
                                              true,
                                              16 * 1024 * 1024,
                                              60 * 1000,
-                                             self.0.db_mgr.0.notifier.clone()).await;
+                                             self.0.db_mgr.0.notifier.clone(), Some(&self.0.db_mgr.0.close)).await;
 
                     //注册创建的有序日志表
                     install_registered_table(&mut *tables,
@@ -4471,7 +4532,7 @@ impl<
                 //创建一个只写日志表
                 let table_path = self.0.db_mgr.0.tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
                 let table =
-                    LogWriteTable::new(self.0.db_mgr.0.rt.clone(),
+                    LogWriteTable::new_with_owner(self.0.db_mgr.0.rt.clone(),
                                          table_path,
                                          name.clone(),
                                          512 * 1024 * 1024,
@@ -4480,7 +4541,7 @@ impl<
                                          2 * 1024 * 1024,
                                          true,
                                          16 * 1024 * 1024,
-                                         60 * 1000).await;
+                                         60 * 1000, Some(&self.0.db_mgr.0.close)).await;
 
                 //注册创建的只写日志表
                 install_registered_table(&mut *tables,
@@ -4494,7 +4555,7 @@ impl<
                 if let CreateTableOptions::BtreeOrdTab(cache_size, enable_compact) = options.clone() {
                     //有序日志表的选项
                     let table =
-                        BtreeOrderedTable::new(self.0.db_mgr.0.rt.clone(),
+                        BtreeOrderedTable::try_new_with_owner(self.0.db_mgr.0.rt.clone(),
                                                table_path,
                                                name.clone(),
                                                cache_size,
@@ -4502,7 +4563,8 @@ impl<
                                                1024 * 1024,
                                                60 * 1000,
                                                enable_accelerated_repair,
-                                               self.0.db_mgr.0.notifier.clone()).await;
+                                               self.0.db_mgr.0.notifier.clone(), Some(&self.0.db_mgr.0.close)).await?
+                            .ok_or_else(|| Error::new(ErrorKind::AlreadyExists, format!("B 树文件已被占用：{name:?}")))?;
 
                     //注册创建的有序日志表
                     install_registered_table(&mut *tables,
@@ -4675,14 +4737,12 @@ impl<
             }
         }
 
-        // 并发创建待创建的表。当前每个任务只有在正常返回时才递减 count；spawn 返回值被忽略，
-        // 表构造 panic 或 runtime 拒绝任务时 result 可能永远不完成，调用方会持续等待。这是
-        // FIND-CTOR-001/FIND-SPAWN-001 已归档的非最终启动错误边界，不能误读为 IOResult 已覆盖
-        // 所有表加载失败。
-        let result = AsyncValue::new();
-        let count = Arc::new(AtomicU64::new(require_create_tables.len() as u64));
+        // 父调用即使提前返回，所有已投递的开表工作仍分别负责其文件；每个子任务只报告一次。
+        let (results, opened) = async_channel::unbounded();
         for (name, meta, options) in require_create_tables.clone() {
             let db_rt = self.0.db_mgr.0.rt.clone();
+            let close = self.0.db_mgr.0.close.clone();
+            let opening = close.track(Group::Work);
             let tables_path = self
                 .0
                 .db_mgr
@@ -4696,124 +4756,128 @@ impl<
                 .tables
                 .clone();
             let key_versions = self.0.db_mgr.0.key_versions.clone();
-            let result_copy = result.clone();
-            let count_copy = count.clone();
+            let result_copy = results.clone();
 
             let notifier = self.0.db_mgr.0.notifier.clone();
-            let _ = self.0.db_mgr.0.rt.spawn(async move {
-                //待创建的指定名称的表不存在，则创建指定名称的表，并将表的元信息注册到元信息表
-                match meta.table_type {
-                    KVDBTableType::MemOrdTab => {
-                        //创建一个有序内存表
-                        let table = MemoryOrderedTable::new(name.clone(),
-                                                            meta.persistence);
+            self.0.db_mgr.0.rt.spawn(async move {
+                let _opening = opening;
+                let opening = async {
+                    //待创建的指定名称的表不存在，则创建指定名称的表，并将表的元信息注册到元信息表
+                    match meta.table_type {
+                        KVDBTableType::MemOrdTab => {
+                            //创建一个有序内存表
+                            let table = MemoryOrderedTable::new(name.clone(),
+                                                                meta.persistence);
 
-                        //注册创建的有序内存表
-                        let mut tables = tables.write().await;
-                        install_registered_table(&mut *tables,
-                                                 &key_versions,
-                                                 name.clone(),
-                                                 KVDBTable::MemOrdTab(table));
-                    },
-                    KVDBTableType::LogOrdTab => {
-                        //创建一个有序日志表
-                        let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
-                        if let Some(CreateTableOptions::LogOrdTab(log_file_limit, block_limit, load_buf_len)) = options.clone() {
-                            //有序日志表的选项
-                            let table =
-                                LogOrderedTable::new(db_rt,
-                                                     table_path,
-                                                     name.clone(),
-                                                     log_file_limit,
-                                                     block_limit,
-                                                     None,
-                                                     load_buf_len as u64,
-                                                     is_checksum,
-                                                     16 * 1024 * 1024,
-                                                     60 * 1000,
-                                                     notifier).await;
-
-                            //注册创建的有序日志表
+                            //注册创建的有序内存表
                             let mut tables = tables.write().await;
                             install_registered_table(&mut *tables,
                                                      &key_versions,
                                                      name.clone(),
-                                                     KVDBTable::LogOrdTab(table));
-                        } else {
-                            //没有有序日志表的选项，则立即通知错误原因
-                            result_copy.set(Err(Error::new(ErrorKind::Other,
-                                                           format!("Create table failed, name: {:?}, meta: {:?}, options: {:?}, reason: invalid options",
-                                                                   name,
-                                                                   meta,
-                                                                   options))));
-                            return;
-                        }
-                    },
-                    KVDBTableType::LogWTab => {
-                        //创建一个只写日志表
-                        let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
-                        let table =
-                            LogWriteTable::new(db_rt,
-                                               table_path,
-                                               name.clone(),
-                                               512 * 1024 * 1024,
-                                               2 * 1024 * 1024,
-                                               None,
-                                               2 * 1024 * 1024,
-                                               is_checksum,
-                                               16 * 1024 * 1024,
-                                               60 * 1000).await;
+                                                     KVDBTable::MemOrdTab(table));
+                        },
+                        KVDBTableType::LogOrdTab => {
+                            //创建一个有序日志表
+                            let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
+                            if let Some(CreateTableOptions::LogOrdTab(log_file_limit, block_limit, load_buf_len)) = options.clone() {
+                                //有序日志表的选项
+                                let table =
+                                    LogOrderedTable::new_with_owner(db_rt,
+                                                         table_path,
+                                                         name.clone(),
+                                                         log_file_limit,
+                                                         block_limit,
+                                                         None,
+                                                         load_buf_len as u64,
+                                                         is_checksum,
+                                                         16 * 1024 * 1024,
+                                                         60 * 1000,
+                                                         notifier, Some(&close)).await;
 
-                        //注册创建的只写日志表
-                        let mut tables = tables.write().await;
-                        install_registered_table(&mut *tables,
-                                                 &key_versions,
-                                                 name.clone(),
-                                                 KVDBTable::LogWTab(table));
-                    },
-                    KVDBTableType::BtreeOrdTab => {
-                        //创建一个有序B树表
-                        let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
-                        if let Some(CreateTableOptions::BtreeOrdTab(cache_size, enable_compact)) = options.clone() {
-                            //有序日志表的选项
+                                //注册创建的有序日志表
+                                let mut tables = tables.write().await;
+                                install_registered_table(&mut *tables,
+                                                         &key_versions,
+                                                         name.clone(),
+                                                         KVDBTable::LogOrdTab(table));
+                            } else {
+                                //没有有序日志表的选项，则立即通知错误原因
+                                return Err(Error::new(ErrorKind::Other,
+                                                               format!("Create table failed, name: {:?}, meta: {:?}, options: {:?}, reason: invalid options",
+                                                                       name,
+                                                                       meta,
+                                                                       options)));
+                            }
+                        },
+                        KVDBTableType::LogWTab => {
+                            //创建一个只写日志表
+                            let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
                             let table =
-                                BtreeOrderedTable::new(db_rt,
-                                                       table_path,
-                                                       name.clone(),
-                                                       cache_size,
-                                                       enable_compact,
-                                                       1024 * 1024,
-                                                       60 * 1000,
-                                                       enable_accelerated_repair,
-                                                       notifier).await;
+                                LogWriteTable::new_with_owner(db_rt,
+                                                   table_path,
+                                                   name.clone(),
+                                                   512 * 1024 * 1024,
+                                                   2 * 1024 * 1024,
+                                                   None,
+                                                   2 * 1024 * 1024,
+                                                   is_checksum,
+                                                   16 * 1024 * 1024,
+                                                   60 * 1000, Some(&close)).await;
 
-                            //注册创建的有序日志表
+                            //注册创建的只写日志表
                             let mut tables = tables.write().await;
                             install_registered_table(&mut *tables,
                                                      &key_versions,
                                                      name.clone(),
-                                                     KVDBTable::BtreeOrdTab(table));
-                        } else {
-                            //没有有序日志表的选项，则立即通知错误原因
-                            result_copy.set(Err(Error::new(ErrorKind::Other,
-                                                           format!("Create table failed, name: {:?}, meta: {:?}, options: {:?}, reason: invalid options",
-                                                                   name,
-                                                                   meta,
-                                                                   options))));
-                            return;
-                        }
-                    },
-                }
+                                                     KVDBTable::LogWTab(table));
+                        },
+                        KVDBTableType::BtreeOrdTab => {
+                            //创建一个有序B树表
+                            let table_path = tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
+                            if let Some(CreateTableOptions::BtreeOrdTab(cache_size, enable_compact)) = options.clone() {
+                                //有序日志表的选项
+                                let table =
+                                    BtreeOrderedTable::try_new_with_owner(db_rt,
+                                                           table_path,
+                                                           name.clone(),
+                                                           cache_size,
+                                                           enable_compact,
+                                                           1024 * 1024,
+                                                           60 * 1000,
+                                                           enable_accelerated_repair,
+                                                           notifier, Some(&close)).await?
+                                        .ok_or_else(|| Error::new(ErrorKind::AlreadyExists, format!("B 树文件已被占用：{name:?}")))?;
 
-                if count_copy.fetch_sub(1, Ordering::AcqRel) <= 1 {
-                    //本次所有待创建的表都已创建成功，则立即通知创建成功
-                    result_copy.set(Ok(()));
-                }
-            });
+                                //注册创建的有序日志表
+                                let mut tables = tables.write().await;
+                                install_registered_table(&mut *tables,
+                                                         &key_versions,
+                                                         name.clone(),
+                                                         KVDBTable::BtreeOrdTab(table));
+                            } else {
+                                //没有有序日志表的选项，则立即通知错误原因
+                                return Err(Error::new(ErrorKind::Other,
+                                                               format!("Create table failed, name: {:?}, meta: {:?}, options: {:?}, reason: invalid options",
+                                                                       name,
+                                                                       meta,
+                                                                       options)));
+                            }
+                        },
+                    }
+
+                    Ok(())
+                };
+                let result = std::panic::AssertUnwindSafe(opening).catch_unwind().await
+                    .unwrap_or_else(|_| Err(Error::other("启动时打开表失败")));
+                let _ = result_copy.try_send(result);
+            })?;
         }
 
         //等待批量创建表全部成功
-        result.await?;
+        drop(results);
+        for _ in 0..require_create_tables.len() {
+            opened.recv().await.map_err(Error::other)??;
+        }
 
         //注册表的元信息
         let mut tables = self
@@ -4891,7 +4955,7 @@ impl<
                 //创建一个有序日志表
                 let table_path = self.0.db_mgr.0.tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
                 let table =
-                    LogOrderedTable::new(self.0.db_mgr.0.rt.clone(),
+                    LogOrderedTable::new_with_owner(self.0.db_mgr.0.rt.clone(),
                                          table_path,
                                          name.clone(),
                                          512 * 1024 * 1024,
@@ -4901,7 +4965,7 @@ impl<
                                          true,
                                          16 * 1024 * 1024,
                                          60 * 1000,
-                                         self.0.db_mgr.0.notifier.clone()).await;
+                                         self.0.db_mgr.0.notifier.clone(), Some(&self.0.db_mgr.0.close)).await;
 
                 //注册创建的有序日志表
                 install_registered_table(&mut *tables,
@@ -4913,7 +4977,7 @@ impl<
                 //创建一个只写日志表
                 let table_path = self.0.db_mgr.0.tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
                 let table =
-                    LogWriteTable::new(self.0.db_mgr.0.rt.clone(),
+                    LogWriteTable::new_with_owner(self.0.db_mgr.0.rt.clone(),
                                        table_path,
                                        name.clone(),
                                        512 * 1024 * 1024,
@@ -4922,7 +4986,7 @@ impl<
                                        2 * 1024 * 1024,
                                        true,
                                        16 * 1024 * 1024,
-                                       60 * 1000).await;
+                                       60 * 1000, Some(&self.0.db_mgr.0.close)).await;
 
                 //注册创建的只写日志表
                 install_registered_table(&mut *tables,
@@ -4934,7 +4998,7 @@ impl<
                 //尝试创建一个有序B树表
                 let table_path = self.0.db_mgr.0.tables_path.join(name.as_str()); //通过键值对数据库的表所在目录的路径与表名，生成表所在目录的路径
                 if let Some(table) =
-                    BtreeOrderedTable::try_new(self.0.db_mgr.0.rt.clone(),
+                    BtreeOrderedTable::try_new_with_owner(self.0.db_mgr.0.rt.clone(),
                                                table_path,
                                                name.clone(),
                                                DEFAULT_CACHE_SIZE,
@@ -4942,7 +5006,7 @@ impl<
                                                1024 * 1024,
                                                60 * 1000,
                                                enable_accelerated_repair,
-                                               self.0.db_mgr.0.notifier.clone()).await {
+                                               self.0.db_mgr.0.notifier.clone(), Some(&self.0.db_mgr.0.close)).await? {
                     //尝试创建成功，则注册创建的有序日志表
                     install_registered_table(&mut *tables,
                                              &self.0.db_mgr.0.key_versions,
@@ -6054,14 +6118,14 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .start(KVDBTransaction::RootTr(self.clone()))
+            .start(KVDBTransaction::RootTr(self.framework_copy()))
             .await?;
         let prepare_output = self
             .0
             .db_mgr
             .0
             .tr_mgr
-            .prepare_all_conflicts(KVDBTransaction::RootTr(self.clone()))
+            .prepare_all_conflicts(KVDBTransaction::RootTr(self.framework_copy()))
             .await?;
 
         if self.is_require_persistence() {
@@ -6266,14 +6330,14 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .start(KVDBTransaction::RootTr(self.clone()))
+            .start(KVDBTransaction::RootTr(self.framework_copy()))
             .await?;
         let prepare_output = self
             .0
             .db_mgr
             .0
             .tr_mgr
-            .prepare_all_conflicts(KVDBTransaction::RootTr(self.clone()))
+            .prepare_all_conflicts(KVDBTransaction::RootTr(self.framework_copy()))
             .await?;
 
         if self.is_require_persistence() {
@@ -6297,7 +6361,7 @@ impl<
                 .db_mgr
                 .0
                 .tr_mgr
-                .start(KVDBTransaction::RootTr(self.clone()))
+                .start(KVDBTransaction::RootTr(self.framework_copy()))
                 .await {
                 //初始化键值对数据库的根事务失败，则立即返回错误原因
                 return Err(e);
@@ -6315,7 +6379,7 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .prepare(KVDBTransaction::RootTr(self.clone()))
+            .prepare(KVDBTransaction::RootTr(self.framework_copy()))
             .await {
             Err(e) => {
                 //预提交键值对数据库的根事务失败，则立即返回错误原因
@@ -6357,7 +6421,7 @@ impl<
                 .db_mgr
                 .0
                 .tr_mgr
-                .start(KVDBTransaction::RootTr(self.clone()))
+                .start(KVDBTransaction::RootTr(self.framework_copy()))
                 .await {
                 //初始化键值对数据库的根事务失败，则立即返回错误原因
                 return Err(e);
@@ -6372,7 +6436,7 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .prepare_conflicts(KVDBTransaction::RootTr(self.clone()))
+            .prepare_conflicts(KVDBTransaction::RootTr(self.framework_copy()))
             .await {
             Err(e) => {
                 //预提交键值对数据库的根事务失败，则立即返回错误原因
@@ -6517,25 +6581,41 @@ impl<
         // write_batch；后者的独立实现缺陷归档为 FIND-ASYNC-FILE-BATCH-001，不得据此扩大本边界。
         // 普通三叶根的直接结构、共享 TID/CID、一次 WAL 和 data-only 最终状态由
         // tests/ordinary_multi_table_recovery.rs 验证；该测试不改变本处顺序或计数算法。
-        let commit_confirm = KVDBCommitConfirm::new(self.0.db_mgr.0.rt.clone(),
+        let commit_confirm = KVDBCommitConfirm::managed(self.0.db_mgr.0.rt.clone(),
                                                     self.0.db_mgr.0.tr_mgr.commit_logger(),
                                                     self.get_transaction_uid().unwrap(),
                                                     self.get_commit_uid(),
-                                                    self.persistent_children_len());
+                                                    self.persistent_children_len(),
+                                                    Some(self.0.db_mgr.0.close.clone()), false);
 
         // manager.commit 消费调用方原样交回的一次性 token。非持久化/空 token 只跳过 WAL
         // append/flush，仍提交整棵 Prepared 可写树；显式只读根由上游短路节点 commit。只有
         // manager 返回成功后才能 finish，避免提交失败时提前从活动表移除而丢失诊断/恢复状态。
+        let wal = self.is_writable() && self.get_status() == Transaction2PcStatus::Prepared
+            && self.is_require_persistence() && !prepare_output.is_empty();
+        if wal {
+            if let (Some(tid), Some(cid)) = (self.get_transaction_uid(), self.get_commit_uid()) {
+                self.0.db_mgr.0.close.expect_confirm(tid, cid);
+            }
+        }
         match self
             .0
             .db_mgr
             .0
             .tr_mgr
-            .commit(KVDBTransaction::RootTr(self.clone()),
+            .commit(KVDBTransaction::RootTr(self.framework_copy()),
                     prepare_output,
                     commit_confirm)
             .await {
-            Err(e) => Err(e),
+            Err(e) => {
+                if wal && matches!(self.get_status(), Transaction2PcStatus::LogCommitFailed | Transaction2PcStatus::CommitFailed) {
+                    let mut failure = shutdown::failure("根事务提交结果不确定", Error::other(format!("{e:?}")));
+                    failure.transaction_id = self.get_transaction_uid();
+                    failure.commit_id = self.get_commit_uid();
+                    self.0.db_mgr.0.close.record(failure);
+                }
+                Err(e)
+            },
             Ok(_) => {
                 // finish 只注销外层根并更新 produced/consumed/source 计数，不等待 detached
                 // 表持久化、根 WAL confirm 或 .bak。成功 API 与最终确认是两个有序阶段。
@@ -6544,7 +6624,8 @@ impl<
                     .db_mgr
                     .0
                     .tr_mgr
-                    .finish(KVDBTransaction::RootTr(self.clone()));
+                    .finish(KVDBTransaction::RootTr(self.framework_copy()));
+                self.0.lease.end();
                 Ok(())
             }
         }
@@ -6562,7 +6643,7 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .rollback(KVDBTransaction::RootTr(self.clone()))
+            .rollback(KVDBTransaction::RootTr(self.framework_copy()))
             .await {
             //回滚键值对数据库的根事务失败，则立即返回错误原因
             return Err(e);
@@ -6575,7 +6656,8 @@ impl<
             .db_mgr
             .0
             .tr_mgr
-            .finish(KVDBTransaction::RootTr(self.clone()));
+            .finish(KVDBTransaction::RootTr(self.framework_copy()));
+        self.0.lease.end();
         Ok(())
     }
 
@@ -6620,19 +6702,21 @@ impl<
         // 恢复提交沿用正常提交的成功信号协议：只有本次重放涉及的全部持久化子表成功，
         // 原根 WAL 才能确认；任一数据文件失败都不发送成功信号。详见 CONTRACT-CFM-001：
         // docs/SEMANTIC_CONTRACTS.md#contract-confirm-success-only。
-        let commit_confirm = KVDBCommitConfirm::new(self.0.db_mgr.0.rt.clone(),
+        let commit_confirm = KVDBCommitConfirm::managed(self.0.db_mgr.0.rt.clone(),
                                                     self.0.db_mgr.0.tr_mgr.commit_logger(),
                                                     transaction_uid.clone(),
                                                     Some(commit_uid.clone()),
-                                                    self.persistent_children_len());
+                                                    self.persistent_children_len(),
+                                                    Some(self.0.db_mgr.0.close.clone()), true);
 
         //重播提交键值对数据库的根事务
+        self.0.db_mgr.0.close.expect_confirm(transaction_uid.clone(), commit_uid.clone());
         match self
             .0
             .db_mgr
             .0
             .tr_mgr
-            .replay_commit(KVDBTransaction::RootTr(self.clone()),
+            .replay_commit(KVDBTransaction::RootTr(self.framework_copy()),
                            transaction_uid,
                            commit_uid,
                            prepare_output,
@@ -6646,7 +6730,8 @@ impl<
                     .db_mgr
                     .0
                     .tr_mgr
-                    .finish(KVDBTransaction::RootTr(self.clone()));
+                    .finish(KVDBTransaction::RootTr(self.framework_copy()));
+                self.0.lease.end();
                 Ok(())
             }
         }
@@ -6711,6 +6796,7 @@ struct InnerRootTransaction<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > {
+    lease: RootLease,
     /// 原样继承到子事务的来源标签；参与来源计数/限流、诊断和事件，不参与 UID 生成。
     source:             Atom,
     /// 上游 `start` 为外层根生成并递归发布给全部 owned 子节点的事务 ID。
@@ -6810,11 +6896,10 @@ impl<
 
 // 数据库跟踪循环
 #[cfg(feature = "trace")]
-async fn loop_tracing<R, C, Log>(rt: R,
+async fn loop_tracing<C, Log>(rt: MultiTaskRuntime<()>,
                                  db_mgr: KVDBManager<C, Log>,
                                  interval: usize)
-    where R: AsyncRuntime,
-          C: Clone + Send + 'static,
+    where C: Clone + Send + 'static,
           Log: AsyncCommitLog<C = C, Cid = Guid>,
 {
     let meter = get_database_meter();
@@ -6822,8 +6907,9 @@ async fn loop_tracing<R, C, Log>(rt: R,
     let mut previous_tables = HashSet::new();
     let mut previous_api_metrics = KeyVersionApiMetricsSnapshot::default();
     let mut previous_transaction_metrics = TransactionLifecycleMetricsSnapshot::default();
-    loop {
-        rt.timeout(interval).await;
+    let stop = db_mgr.0.close.stopping();
+    while shutdown::next_tick(&rt, interval, Some(&stop)).await {
+        let Some(_work) = db_mgr.0.close.admit() else { break; };
         let now = Instant::now();
         let mut current_tables = HashSet::new();
         for table in db_mgr.tables().await {

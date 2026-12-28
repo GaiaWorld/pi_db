@@ -51,6 +51,46 @@ const BTREE_TABLE: &str = "metrics_btree";
 const TEST_TIMEOUT: Duration = Duration::from_secs(45);
 static REAL_DB_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// 在最后一次启动发布前让真实监听器处理一次请求，随后用新的调用完成同一库的关闭。
+#[test]
+fn test_listener_close_before_running_remains_rejected_after_startup() {
+    use futures::FutureExt;
+    use crate::db::{CloseError, CloseStatus};
+    use crate::utils::KVDBEvent;
+    let root = TempRoot::new("close-before-running").unwrap();
+    let path = root.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        let logger = CommitLoggerBuilder::new(rt.clone(), path.join("wal")).build().await.map_err(|e| e.to_string())?;
+        let manager = Transaction2PcManager::new(rt.clone(), GuidGen::new(0, 7), logger);
+        let mut builder = KVDBManagerBuilder::new(rt, manager, path.join("db"));
+        let (enters, entered) = async_channel::bounded(1);
+        let (resume, paused) = async_channel::bounded(1);
+        builder.before_running = Some((enters, paused));
+        let (tx, rx) = async_channel::bounded(1);
+        let start = builder.startup_with_listener(false, Some(move |db: &RealDb, _: &Transaction2PcManager<usize, CommitLogger>, events: &mut Vec<KVDBEvent<pi_guid::Guid>>| {
+            assert!(events.drain(..).any(|e| e.is_report_transaction_info()));
+            assert!(matches!(db.close_status(), CloseStatus::Initializing));
+            let now = db.close(Some(Duration::ZERO)).now_or_never();
+            assert!(matches!(now, Some(Err(CloseError::Initializing))));
+            assert!(tx.try_send([db.close(None), db.close(Some(Duration::from_secs(1)))]).is_ok());
+        }));
+        let early = async {
+            let db = entered.recv().await.unwrap();
+            db.report_transaction_info().await.unwrap();
+            let calls = rx.recv().await.unwrap();
+            assert!(matches!(db.close_status(), CloseStatus::Initializing));
+            resume.send(()).await.unwrap();
+            calls
+        };
+        let (started, calls) = futures::join!(start, early);
+        let db = started.map_err(|e| e.to_string())?;
+        assert!(matches!(db.close_status(), CloseStatus::Running));
+        for call in calls { assert!(matches!(call.await, Err(CloseError::Initializing))); }
+        assert!(db.close(None).await.map_err(|e| e.to_string())?);
+        Ok(())
+    }).unwrap();
+}
+
 /// 直接读取 SDK 聚合结果，固定 instrument 名、低基数 label、Counter 值和删表零 Gauge。
 #[test]
 fn test_trace_instruments_export_exact_contract() {
@@ -320,7 +360,7 @@ async fn verify_real_metrics(db: &RealDb) -> TestResult<()> {
     }
 
     let before_rejection = db.transaction_metrics_snapshot();
-    db.close();
+    assert!(db.close(None).await.map_err(|e| e.to_string())?);
     require(db.transaction(Atom::from("metrics rejected"), true, 10_000, 10_000).is_none(),
             "closed database accepted a new transaction")?;
     require(db.transaction_metrics_snapshot() == before_rejection,

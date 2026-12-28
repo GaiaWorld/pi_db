@@ -24,6 +24,7 @@
 //! 完整内部结构、锁序、2PC、collector、repair、性能和证据矩阵见
 //! `docs/BTREE_TABLE_INTERNAL_CONTRACT.md#btree-table-internal-contract-index`。
 
+use crate::db::shutdown::{self, CloseControl, Group, ManagedTable};
 use std::{mem, thread};
 use std::path::{Path, PathBuf};
 use std::collections::{VecDeque, HashMap, BTreeMap, hash_map::Entry as HashMapEntry};
@@ -244,7 +245,7 @@ impl<
         // 当前实现以 redb table.len() 为基线，再只补计 redb miss 的 overlay Key；它没有完整
         // 抵消 tombstone 或区分 cache-only tombstone。因此结果不是严格逻辑长度，已归档为
         // FIND-TABLE-002，待语义冻结和真实参考模型专项后再决定是否修改。
-        if let Ok(tr) = self.0.inner.read().begin_read() {
+        if let Ok(tr) = self.begin_read() {
             if let Ok(table) = tr.open_table(DEFAULT_TABLE_NAME) {
                 let mut table_len = table.len().unwrap_or(0) as usize;
                 let cache_copy = self.0.cache.lock().clone();
@@ -318,7 +319,11 @@ impl<
 
             //将所有未持久的事务，强制持久化提交
             let mut locked = self.0.inner.write(); //避免外部产生其它事务
-            let mut transaction = match locked.begin_write() {
+            let Some(database) = locked.as_mut() else {
+                table.0.collecting.store(false, Ordering::Release);
+                return Err(KVTableTrError::new_transaction_error(ErrorLevel::Normal, "表引擎已关闭"));
+            };
+            let mut transaction = match database.begin_write() {
                 Err(e) => {
                     //创建写事务失败，则立即返回错误原因
                     table.0.collecting.store(false, Ordering::Release); //设置为已整理结束
@@ -345,7 +350,7 @@ impl<
             // 穿入重试窗口。该同步阻塞是既有维护边界，不得把等待改成跨 await 持锁。
             let now = Instant::now();
             match compact_with_bounded_retry(
-                || locked.compact(CompactionMode::Balanced),
+                || database.compact(CompactionMode::Balanced),
                 || thread::sleep(BTREE_COMPACT_RETRY_INTERVAL),
             ) {
                 Ok(_) => {
@@ -373,6 +378,31 @@ impl<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > BtreeOrderedTable<C, Log> {
+    fn begin_read(&self) -> Result<ReadTransaction, redb::TransactionError> {
+        self.0.inner.read().as_ref().ok_or(redb::StorageError::DatabaseClosed)?.begin_read()
+    }
+
+    fn engine_close(&self) -> shutdown::Engine {
+        let file = self.0.inner.clone();
+        let table = self.name();
+        let path = self.0.path.clone();
+        let engine_id = self.0.managed.as_ref().map(|m| m.id);
+        Box::new(move || {
+            // 与读写使用同一把锁；取出所有权后再释放锁并关闭文件。
+            let database = file.write().take();
+            match database {
+                Some(db) => db.close(),
+                None => Err(DatabaseError::Storage(redb::StorageError::DatabaseClosed)),
+            }.map_err(|e| {
+                let mut failure = shutdown::failure("显式关闭 B 树引擎", e);
+                failure.table = Some(table);
+                failure.path = Some(path);
+                failure.engine_id = engine_id;
+                failure
+            })
+        })
+    }
+
     /// 读取当前已提交的逻辑值，并严格传播 redb 点读错误。
     ///
     /// overlay 的 value/tombstone 是最终逻辑状态；只有 overlay 完全缺席才回落 redb。
@@ -385,8 +415,7 @@ impl<
         }
         drop(cache);
 
-        let inner = self.0.inner.read();
-        let transaction = inner.begin_read().map_err(|e| {
+        let transaction = self.begin_read().map_err(|e| {
             Error::new(ErrorKind::Other,
                        format!("Query b-tree ordered table with version failed, table: {:?}, key_bytes: {}, stage: begin_read, reason: {:?}",
                                self.0.name.as_str(),
@@ -423,7 +452,7 @@ impl<
     /// 打开一个有序 B 树表（B-tree table）。已有 `table.dat` 须使用 redb v3 文件格式。
     ///
     /// 跨版本交接前须退出持有该文件的进程，并确认文件句柄（file handle）已释放。
-    /// 管理器软关闭（soft close）后，后台收集任务（collector）仍可能持有表和文件。
+    /// 管理器拥有的引擎仅在安全关闭（graceful shutdown）成功后保证已经显式关闭。
     /// 整库回退到 redb 2.6 时，恢复升级前同一时点的数据库目录及根前导日志（WAL）。
     ///
     /// `cache_size < 32 KiB` 会回退到 2 MiB 默认值；`waits_limit/wait_timeout` 控制 redb
@@ -465,12 +494,29 @@ impl<
     pub(crate) async fn try_new<P: AsRef<Path>>(rt: MultiTaskRuntime<()>,
                                                 path: P,
                                                 name: Atom,
-                                                mut cache_size: usize,
+                                                cache_size: usize,
                                                 enable_compact: bool,
                                                 waits_limit: usize,
                                                 wait_timeout: usize,
                                                 enable_accelerated_repair: bool,
                                                 notifier: Option<Sender<KVDBEvent<Guid>>>) -> Option<Self>
+    {
+        Self::try_new_with_owner(rt, path, name.clone(), cache_size, enable_compact, waits_limit,
+                                 wait_timeout, enable_accelerated_repair, notifier, None).await
+            .unwrap_or_else(|e| panic!("Create b-tree ordered table failed, table: {:?}, cache_size: {:?}, enable_compact: {:?}, reason: {:?}",
+                                       name, cache_size, enable_compact, e.get_ref()))
+    }
+
+    pub(crate) async fn try_new_with_owner<P: AsRef<Path>>(rt: MultiTaskRuntime<()>,
+                                                path: P,
+                                                name: Atom,
+                                                cache_size: usize,
+                                                enable_compact: bool,
+                                                waits_limit: usize,
+                                                wait_timeout: usize,
+                                                enable_accelerated_repair: bool,
+                                                notifier: Option<Sender<KVDBEvent<Guid>>>,
+                                     owner: Option<&Arc<CloseControl>>) -> IOResult<Option<Self>>
     {
         let now = Instant::now();
         let cache_size = if cache_size < MIN_CACHE_SIZE {
@@ -481,12 +527,7 @@ impl<
 
         if !path.as_ref().exists() {
             //指定的路径不存在，则线程安全的创建指定路径
-            if let Err(e) = create_dir(rt.clone(), path.as_ref().to_path_buf()).await {
-                //创建指定路径的目录失败，则立即返回
-                panic!("Create b-tree ordered table dir failed, path: {:?}, {:?}",
-                       path.as_ref(),
-                       e);
-            }
+            create_dir(rt.clone(), path.as_ref().to_path_buf()).await?;
         }
 
         let path = path
@@ -522,20 +563,10 @@ impl<
             })
             .create(path.clone())
         {
-            Err(e) => {
-                if let DatabaseError::DatabaseAlreadyOpen = &e {
-                    //已打开，则忽略打开指定路径下的有序B树表
-                    None
-                } else {
-                    panic!("Create b-tree ordered table failed, table: {:?}, cache_size: {:?}, enable_compact: {:?}, reason: {:?}",
-                           name,
-                           cache_size,
-                           enable_compact,
-                           e);
-                }
-            },
+            Err(DatabaseError::DatabaseAlreadyOpen) => Ok(None),
+            Err(e) => Err(Error::other(e)),
             Ok(db) => {
-                let inner = RwLock::new(db);
+                let inner = Arc::new(RwLock::new(Some(db)));
                 let cache = Mutex::new(OrdMap::new(None));
                 let cache_flags = Mutex::new(XHashMap::default());
                 let prepare = Mutex::new(XHashMap::default());
@@ -544,6 +575,7 @@ impl<
                 let collecting = AtomicBool::new(false);
 
                 let inner = InnerBtreeOrderedTable {
+                    managed: owner.map(ManagedTable::new),
                     name: name.clone(),
                     path: path.clone(),
                     inner,
@@ -561,6 +593,19 @@ impl<
                     enable_accelerated_repair,
                 };
                 let table = BtreeOrderedTable(Arc::new(inner));
+                //启动有序B树表的提交待确认事务的定时整理
+                if let Some(owner) = owner {
+                    // 待回写的事务本身保活表；单为将来关闭文件不应保活整个表及缓存。
+                    let pending = Arc::downgrade(&table.0);
+                    owner.register_table(Some(table.engine_close()), move || async move {
+                        if let Some(inner) = pending.upgrade() {
+                            let closing = BtreeOrderedTable(inner);
+                            if !closing.0.waits.lock().await.is_empty() {
+                                let _ = collect_waits(&closing, true).await;
+                            }
+                        }
+                    }.boxed());
+                }
                 info!("Load b-tree ordered table succeeded, table: {:?}, keys: {:?}, cache_size: {:?}, enable_compact: {:?}, time: {:?}",
                     name,
                     table.len(),
@@ -568,13 +613,26 @@ impl<
                     enable_compact,
                     now.elapsed());
 
-                //启动有序B树表的提交待确认事务的定时整理
-                let table_copy = table.clone();
-                let _ = table.0.rt.spawn(async move {
-                    let table_ref = &table_copy;
-                    loop {
+                let actor = owner.map(|db| db.track(Group::Workers));
+                let stop = owner.map(|db| db.stopping());
+                let weak = Arc::downgrade(&table.0);
+                // 单独构造的表仍由原后台任务持有；管理器创建的表只在实际回写时升级弱引用。
+                let keep = owner.is_none().then(|| table.clone());
+                let timer = table.0.rt.clone();
+                let interval = table.0.wait_timeout;
+                let started = table.0.rt.spawn(async move {
+                    let _actor = actor;
+                    let _keep = keep;
+                    while shutdown::next_tick(&timer, interval, stop.as_ref()).await {
+                        let Some(inner) = weak.upgrade() else { break; };
+                        let table_copy = BtreeOrderedTable(inner);
+                        let table_ref = &table_copy;
+                        let _active = if let Some(db) = _actor.as_ref().map(|w| w.control()) {
+                            let Some(work) = db.admit() else { break; };
+                            Some(work)
+                        } else { None };
                         match collect_waits(table_ref,
-                                            Some(table_copy.0.wait_timeout))
+                                            false)
                             .await
                         {
                             Err((collect_time, statistics)) => {
@@ -592,8 +650,11 @@ impl<
                         }
                     }
                 });
+                if let (Err(e), Some(m)) = (started, table.0.managed.as_ref()) {
+                    m.report("启动表回写", table.name(), table.path().map(Path::to_path_buf), None, None, Arc::new(e));
+                }
 
-                Some(table)
+                Ok(Some(table))
             },
         }
     }
@@ -608,12 +669,13 @@ struct InnerBtreeOrderedTable<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > {
+    managed: Option<ManagedTable>,
     /// 数据库逻辑表名，也是版本缓存和事件中的表身份。
     name:                       Atom,
     /// redb `table.dat` 的完整路径。
     path:                       PathBuf,
     /// redb 数据库；读锁允许创建 redb 读/写事务，写锁用于 compact 等排他维护。
-    inner:                      RwLock<Database>,
+    inner:                      Arc<RwLock<Option<Database>>>,
     /// 已提交只写 overlay。Map 无 Key表示可回落 redb，`Some(value)` 表示覆盖值，`None`
     /// 表示逻辑删除 tombstone；redb 成功提交且 TID 仍匹配后才允许清理。
     /// 详见 CONTRACT-BTREE-DELETE-001 和 `tests/btree_delete_old_value.rs`。
@@ -1035,7 +1097,11 @@ impl<
                     mode: expected_mode,
                     actions: XHashMap::default(),
                 }));
-                let _ = self.0.table.0.rt.spawn(async move {
+                let work = table_copy.0.managed.as_ref().and_then(|m| m.owner.upgrade()).map(|db| db.track(Group::Work));
+                let failure_tid = tr.get_transaction_uid();
+                let failure_cid = tr.get_commit_uid();
+                if let Err(e) = self.0.table.0.rt.spawn(async move {
+                    let _work = work;
                     let mut size = 0;
                     for (key, action) in &prepared.actions {
                         match action {
@@ -1066,7 +1132,7 @@ impl<
                             .store(0, Ordering::Relaxed); //重置待确认的已提交事务的大小计数
 
                         match collect_waits(&table_copy,
-                                            None).await {
+                                            false).await {
                             Err((collect_time, statistics)) => {
                                 error!("Collect b-tree ordered table failed, table: {:?}, time: {:?}, statistics: {:?}, reason: out of size",
                                     table_copy.name().as_str(),
@@ -1081,7 +1147,13 @@ impl<
                             },
                         }
                     }
-                });
+                }) {
+                    let message = format!("投递已提交的表回写失败：{e}");
+                    if let Some(m) = self.0.table.0.managed.as_ref() {
+                        m.report("投递表回写", self.0.table.name(), self.0.table.path().map(Path::to_path_buf), failure_tid, failure_cid, Arc::new(e));
+                    }
+                    return Err(KVTableTrError::new_transaction_error(ErrorLevel::Fatal, message));
+                }
             }
 
             Ok(())
@@ -1223,7 +1295,7 @@ impl<
                     // KVAction::query 没有错误通道，因此 begin_read/open_table/get 错误按当前实现
                     // 降级为 None，并把基线保留为 OverlayMissing。严格传播错误的版本协议读取
                     // 走表级 query_committed，由 query_with_version 映射为可恢复 Common 错误。
-                    let redb_value = if let Ok(trans) = tr.0.table.0.inner.read().begin_read() {
+                    let redb_value = if let Ok(trans) = tr.0.table.begin_read() {
                         if let Ok(inner_table) = trans.open_table(DEFAULT_TABLE_NAME) {
                             let result = inner_table.get(&key);
                             match result {
@@ -1330,8 +1402,7 @@ impl<
                     // OverlayMissing，不能把读取失败伪装成已确认不存在。
                     let redb_result: Result<Option<Binary>, (&'static str, String)> = (|| {
                         let trans = {
-                            let inner = tr.0.table.0.inner.read();
-                            inner.begin_read()
+                            tr.0.table.begin_read()
                         }
                             .map_err(|e| ("begin_read", format!("{:?}", e)))?;
                         let inner_table = trans
@@ -1382,7 +1453,7 @@ impl<
         // CONTRACT-ITER-001 / tests/iterator_snapshot_safety.rs。
         let cache_root = self.0.cache_mut.lock().clone();
         let mut cache_iterator = OrdMapSnapshot::new(cache_root, key.as_ref(), descending);
-        let read_transaction = transaction.0.table.0.inner.read().begin_read();
+        let read_transaction = transaction.0.table.begin_read();
         let stream = stream! {
             let trans = match read_transaction {
                 Err(_e) => {
@@ -1566,7 +1637,7 @@ impl<
         // 仍按既有无错误 item 的 API 表现为空流。
         let cache_root = self.0.cache_mut.lock().clone();
         let mut cache_iterator = OrdMapSnapshot::new(cache_root, key.as_ref(), descending);
-        let read_transaction = transaction.0.table.0.inner.read().begin_read();
+        let read_transaction = transaction.0.table.begin_read();
         let stream = stream! {
             let trans = match read_transaction {
                 Err(_e) => {
@@ -2749,7 +2820,7 @@ impl InnerTransaction {
 
 /// 将已发布到共享 overlay 的事务批量写入 redb，成功后确认根 WAL 并清理旧 overlay。
 ///
-/// `timeout=Some(ms)` 是定时入口，`None` 是容量入口。`collecting` 的 Acquire/Release CAS 保证
+/// 定时或容量入口允许重试尚未取出的队列；最后一次回写还须报告不能再次尝试的错误。`collecting` 的 Acquire/Release CAS 保证
 /// 同一表同时最多一个 collector owner；竞争失败返回零统计，不代表 FIFO 为空。一个批次只用
 /// 一个 redb 写事务，事务数、成功动作数和字节数作为观察统计返回。
 ///
@@ -2760,14 +2831,9 @@ impl InnerTransaction {
 async fn collect_waits<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
->(table: &BtreeOrderedTable<C, Log>, timeout: Option<usize>)
+>(table: &BtreeOrderedTable<C, Log>, final_flush: bool)
     -> Result<(Duration, (usize, usize, usize)), (Duration, (usize, usize, usize))>
 {
-    if let Some(timeout) = timeout {
-        //需要等待指定时间后，再开始整理
-        table.0.rt.timeout(timeout).await;
-    }
-
     // 与所有成功/错误出口的 Release store 配对，禁止定时和容量入口交叉处理同一 FIFO。
     if let Err(_) = table.0.collecting.compare_exchange(false,
                                                         true,
@@ -2794,7 +2860,10 @@ async fn collect_waits<
             .lock()
             .await;
 
-        match table.0.inner.read().begin_write() {
+        let begin = table.0.inner.read().as_ref()
+            .ok_or(redb::TransactionError::from(redb::StorageError::DatabaseClosed))
+            .and_then(Database::begin_write);
+        match begin {
             Err(e) => {
                 //创建redb的写事务失败
                 table
@@ -2808,6 +2877,13 @@ async fn collect_waits<
                             bytes_len,
                             e);
 
+                if let Some(owner) = table.0.managed.as_ref().filter(|_| final_flush) {
+                    let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
+                    for (tr, _, _) in locked.iter() {
+                        owner.report("开始 B 树表回写", table.name(), Some(table.0.path.clone()),
+                                     tr.get_transaction_uid(), tr.get_commit_uid(), source.clone());
+                    }
+                }
                 return Err((now.elapsed(), (trs_len, keys_len, bytes_len)));
             },
             Ok(mut transaction) => {
@@ -2826,6 +2902,13 @@ async fn collect_waits<
                             bytes_len,
                             e);
 
+                        if let Some(owner) = table.0.managed.as_ref().filter(|_| final_flush) {
+                            let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
+                            for (tr, _, _) in locked.iter() {
+                                owner.report("打开 B 树表数据", table.name(), Some(table.0.path.clone()),
+                                             tr.get_transaction_uid(), tr.get_commit_uid(), source.clone());
+                            }
+                        }
                         return Err((now.elapsed(), (trs_len, keys_len, bytes_len)));
                     },
                     Ok(inner_table) => {
@@ -2900,6 +2983,13 @@ async fn collect_waits<
                                 bytes_len,
                                 e);
 
+                    if let Some(owner) = table.0.managed.as_ref() {
+                        let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
+                        for (tr, _) in waits.iter() {
+                            owner.report("提交 B 树表文件", table.name(), Some(table.0.path.clone()),
+                                         tr.get_transaction_uid(), tr.get_commit_uid(), source.clone());
+                        }
+                    }
                     return Err((now.elapsed(), (trs_len, keys_len, bytes_len)));
                 }
             },
@@ -3044,7 +3134,7 @@ mod iterator_read_transaction_tests {
 
     fn seed_redb(table: &TestTable, entries: &[(Binary, Binary)]) {
         let inner = table.0.inner.read();
-        let transaction = inner
+        let transaction = inner.as_ref().unwrap()
             .begin_write()
             .expect("Btree local redb write transaction must open");
         {
@@ -3071,9 +3161,10 @@ mod iterator_read_transaction_tests {
             .init_worker_size(2)
             .build();
         BtreeOrderedTable(Arc::new(InnerBtreeOrderedTable {
+            managed: None,
             name: Atom::from("iterator_read_guard"),
             path,
-            inner: RwLock::new(database),
+            inner: Arc::new(RwLock::new(Some(database))),
             cache: Mutex::new(OrdMap::new(None)),
             cache_flags: Mutex::new(XHashMap::default()),
             prepare: Mutex::new(XHashMap::default()),
@@ -3089,8 +3180,28 @@ mod iterator_read_transaction_tests {
         }))
     }
 
+    #[test]
+    fn test_engine_close_keeps_only_the_open_file_until_explicit_close() {
+        let root = TempRoot::new();
+        let table = build_table(&root);
+        let key = bon_usize(7);
+        let value = bon_usize(19);
+        seed_redb(&table, &[(key.clone(), value.clone())]);
+        let path = table.0.path.clone();
+        let table_ref = Arc::downgrade(&table.0);
+        let close = table.engine_close();
+        drop(table);
+        assert!(table_ref.upgrade().is_none(), "仅为关闭文件，不应保活整张表和缓存");
+        assert!(matches!(Database::open(&path), Err(DatabaseError::DatabaseAlreadyOpen)));
+        close().expect("应能显式关闭已打开的文件");
+        let db = Database::open(&path).expect("关闭成功后应能直接独立打开原文件");
+        let read = db.begin_read().unwrap();
+        let rows = read.open_table(DEFAULT_TABLE_NAME).unwrap();
+        assert_eq!(rows.get(&key).unwrap().unwrap().value().as_ref(), value.as_ref());
+    }
+
     fn assert_read_transaction_active(table: &TestTable, label: &str) {
-        let error = match table.0.inner.write().compact(CompactionMode::Balanced) {
+        let error = match table.0.inner.write().as_mut().unwrap().compact(CompactionMode::Balanced) {
             Ok(_) => panic!("{label}: compact unexpectedly ignored active read"),
             Err(error) => error,
         };
@@ -3100,11 +3211,39 @@ mod iterator_read_transaction_tests {
         );
     }
 
+    /// 在引擎返回边界保留两个原生写事务，取得真实关闭错误，并验证夹在中间的文件也已关闭。
+    #[test]
+    fn test_engine_close_checks_every_instance_and_preserves_native_errors() {
+        let control = CloseControl::new();
+        let roots = [TempRoot::new(), TempRoot::new(), TempRoot::new()];
+        let mut tables = roots.each_ref().map(build_table);
+        for table in &mut tables { Arc::get_mut(&mut table.0).unwrap().managed = Some(ManagedTable::new(&control)); }
+        let active = |table: &TestTable| table.0.inner.read().as_ref().unwrap().begin_write().unwrap();
+        let a = active(&tables[0]);
+        let b = active(&tables[2]);
+        control.running(); control.begin(None);
+        control.close_engines(tables.iter().map(|table| table.engine_close()).collect());
+        control.publish();
+        let crate::db::CloseStatus::Failed(error) = control.status() else { panic!("两项原生关闭失败必须汇总"); };
+        assert_eq!(error.causes().len(), 2);
+        for (cause, index) in error.causes().iter().zip([0, 2]) {
+            assert_eq!(cause.table, Some(tables[index].name()));
+            assert_eq!(cause.path.as_deref(), tables[index].path());
+            assert_eq!(cause.engine_id, tables[index].0.managed.as_ref().map(|m| m.id));
+            assert!(matches!(cause.source.downcast_ref::<DatabaseError>(), Some(DatabaseError::TransactionInProgress)));
+        }
+        assert_ne!(error.causes()[0].engine_id, error.causes()[1].engine_id);
+        Database::open(&tables[1].0.path).unwrap().close().unwrap();
+        for table in &tables { assert!(table.0.inner.read().is_none()); }
+        drop((a, b));
+    }
+
     fn assert_read_transaction_released(table: &TestTable, label: &str) {
         table
             .0
             .inner
             .write()
+            .as_mut().unwrap()
             .compact(CompactionMode::Balanced)
             .unwrap_or_else(|error| panic!("{label}: read transaction remained active: {error:?}"));
     }
@@ -3266,8 +3405,8 @@ mod iterator_read_transaction_tests {
         assert!(!btree_baseline_state_equal(Some(&disk_value), None));
 
         // 两个低层只读分支都必须在表析构前复制值，关闭读事务后所得 Binary 继续有效。
-        let read = table.0.inner.read().begin_read().expect("ordinary read must start");
-        let conflict = table.0.inner.read().begin_read().expect("conflict snapshot must start");
+        let read = table.begin_read().expect("ordinary read must start");
+        let conflict = table.begin_read().expect("conflict snapshot must start");
         for inner in [InnerTransaction::OnlyRead(read, table.name()),
                       InnerTransaction::WriteConflict(conflict, table.name())] {
             let owned = inner.query(&disk_key);
@@ -3386,7 +3525,7 @@ mod iterator_read_transaction_tests {
 
         let root = TempRoot::new();
         let table = build_table(&root);
-        let write = table.0.inner.read().begin_write().expect("fixture write must start");
+        let write = table.0.inner.read().as_ref().unwrap().begin_write().expect("fixture write must start");
         {
             let mut wrong = write.open_table(WRONG_TYPE).expect("fixture schema must open");
             wrong.insert(1, 17).expect("fixture row must be written");
@@ -3433,7 +3572,7 @@ mod iterator_read_transaction_tests {
         assert_eq!(values[0].0.as_ref(), overlay_key.as_ref());
         assert_eq!(values[0].1.as_ref(), overlay_value.as_ref());
 
-        let read = table.0.inner.read().begin_read().expect("fixture read must still start");
+        let read = table.begin_read().expect("fixture read must still start");
         let wrong = read.open_table(WRONG_TYPE).expect("fixture schema must be intact");
         assert_eq!(wrong.len().expect("fixture row count"), 1);
         assert_eq!(wrong.get(1).expect("fixture row must be readable").unwrap().value(), 17);
@@ -3811,7 +3950,7 @@ mod iterator_read_transaction_tests {
             expected.push((bon_usize(index), Binary::new(buffer.bytes)));
         }
         seed_redb(&table, &expected);
-        let write = table.0.inner.read().begin_write().expect("mixed values delete must start");
+        let write = table.0.inner.read().as_ref().unwrap().begin_write().expect("mixed values delete must start");
         {
             let mut disk = write.open_table(DEFAULT_TABLE_NAME).expect("mixed values table must open");
             for (index, (key, expected_value)) in expected.iter().enumerate() {
@@ -4014,8 +4153,8 @@ mod iterator_read_transaction_tests {
                         fs::copy(&calibration, &fixture).expect("isolate each leaf-read case");
                         let (database, reads) = open_range_test_file(&fixture);
                         let original = std::mem::replace(
-                            Arc::get_mut(&mut table.0).unwrap().inner.get_mut(),
-                            database,
+                            &mut *table.0.inner.write(),
+                            Some(database),
                         );
                         let tx = table.transaction(Atom::from("Btree range leaf errors"), true, false, 5_000, 5_000);
                         block_on(tx.upsert(overlay.0.clone(), overlay.1.clone())).unwrap();
@@ -4046,7 +4185,7 @@ mod iterator_read_transaction_tests {
                         // 若已结束的流仍持有读事务，则独立文件后端（storage backend）也会存活。
                         drop(tx);
                         let database = std::mem::replace(
-                            Arc::get_mut(&mut table.0).expect("ended stream retained the table").inner.get_mut(),
+                            Arc::get_mut(&mut Arc::get_mut(&mut table.0).expect("ended stream retained the table").inner).unwrap().get_mut(),
                             original,
                         );
                         let backend = Arc::downgrade(&reads);
