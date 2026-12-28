@@ -27,7 +27,7 @@ fn test_initializing_refusal_is_not_a_terminal_failure() {
     assert!(error.source().is_none());
 }
 
-/// 两个引擎（engine）使用相同表名和路径；第二条没有事务标识（TID）或检查点（checkpoint）。
+/// 两个引擎（engine）使用相同表名和路径；第二条没有根事务标识（TID）或检查点（checkpoint）。
 fn two_failures(first: Arc<io::Error>) -> Arc<[CloseFailure]> {
     let table = Atom::from("orders");
     let path = PathBuf::from("unopened-file.redb");
@@ -121,14 +121,21 @@ fn test_terminal_display_reports_each_context_and_propagates_write_errors() {
     assert_eq!(err.kind(), io::ErrorKind::WriteZero);
 }
 
-/// 判定标注和紧随其后的值是否相符，忽略说明文字使用的分隔标点和空格。
-fn assert_field(row: &str, label: &str, value: &str) {
+/// 只识别独立的定位标注；说明里的“失败列表”没有表名，不能当成表字段。
+fn field_value<'a>(row: &'a str, label: &str) -> Option<&'a str> {
     let mut parts = row
         .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.'))
         .filter(|part| !part.is_empty());
-    assert!(
-        parts.find(|part| *part == label).is_some() && parts.next() == Some(value),
-        "缺少或错配的标注 {label} 与值 {value}：{row}"
+    parts.find(|part| *part == label || (label == "表" && *part == "表名"))?;
+    parts.next()
+}
+
+/// 验证标注和紧随其后的值是否相符，不依赖分隔标点。
+fn assert_field(row: &str, label: &str, value: &str) {
+    assert_eq!(
+        field_value(row, label),
+        Some(value),
+        "缺少或错配的标注 {label}：{row}"
     );
 }
 
@@ -168,7 +175,7 @@ fn test_database_wide_failure_without_table_context() {
     assert!(message.contains("final-confirmation") && message.contains("outcome-unknown"));
     for unavailable in ["表", "路径", "引擎", "TID", "CID", "检查点"] {
         assert!(
-            !message.contains(unavailable),
+            field_value(&message, unavailable).is_none(),
             "引入了未知的定位信息：{message}"
         );
     }
