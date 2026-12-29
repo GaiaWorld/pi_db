@@ -12,12 +12,10 @@
 //! - `append_new_commit_log` 真实轮换 checkpoint，但不增加业务 WAL 计数；
 //! - listener 通道实际执行同步批量回调，回调清空事件后不会保留旧批次；
 //! - 无 listener 时报告请求返回 `ConnectionAborted`；
-//! - clone 共享安全关闭状态，新事务立即被拒绝，但 close 前已创建或已注册的普通提交、可恢复
-//!   冲突 rollback 和版本提交当前仍可完成，且持久化 Memory 的根 WAL 继续进入确认闭环。
+//! - 管理器副本共享关闭状态。只有已登记的持久化 B 树写根可提交已有准备结果或合法回滚。
+//!   已受理的 B 树点读可返回，持有空闲事务或读流不会阻止释放文件。
 //!
-//! 实际关闭结果还要求所有已受理的工作收尾。Btree 非空 overlay 的长度风险由
-//! `FIND-TABLE-002` 和后续表专项负责，本 target 只对
-//! 空 Btree 断言 `0`，不把错误折叠为 `0` 认可为正确设计。
+//! 空 B 树的长度应为零；非空 overlay 的既有长度问题由 FIND-TABLE-002 单独记录。
 //!
 //! 被测入口：`pi_db::db::{KVDBManagerBuilder, KVDBManager}`。
 //! 文档入口：`docs/TEST_AND_BENCHMARK_STRATEGY.md#test-integration`。
@@ -612,7 +610,7 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
 
     active
         .upsert(vec![TableKV::new(
-            Atom::from(MEMORY_VOLATILE),
+            Atom::from(BTREE),
             ordinary_key.clone(),
             Some(ordinary_value.clone()),
         )])
@@ -625,7 +623,7 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
 
     rollback
         .upsert(vec![TableKV::new(
-            Atom::from(MEMORY_VOLATILE),
+            Atom::from(BTREE),
             ordinary_key.clone(),
             Some(rejected_value),
         )])
@@ -649,7 +647,7 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
     expect_eq(
         "ordinary close conflict table",
         &rollback_conflict.0.as_str(),
-        &MEMORY_VOLATILE,
+        &BTREE,
     )?;
     expect_eq(
         "ordinary close conflict key",
@@ -673,6 +671,8 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
             "absent close version baseline was not Delete: {initial_version:?}"
         ),
     )?;
+    // 同一根先读 B 树，再因另一张持久表的写动作提升持久化。
+    assert!(version.keys(Atom::from(BTREE), None, false).await.is_some());
     let version_prepare = version
         .prepare_with_version(
             vec![TableKeyVersion {
@@ -744,51 +744,23 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
         &0,
     )?;
 
-    let precreated_prepare = precreated.prepare_modified().await.map_err(|error| {
-        format!("pre-created transaction could not prepare after close: {error:?}")
-    })?;
-    precreated
-        .commit_modified(precreated_prepare)
-        .await
-        .map_err(|error| {
-            format!("pre-created transaction could not commit after close: {error:?}")
-        })?;
-
-    let observed = observer
-        .query(vec![
-            TableKV::new(
-                Atom::from(MEMORY_VOLATILE),
-                ordinary_key,
-                None,
-            ),
-            TableKV::new(
-                Atom::from(MEMORY_WAL),
-                version_key,
-                None,
-            ),
-        ])
-        .await;
-    expect_eq("close observer result count", &observed.len(), &2usize)?;
-    expect_eq(
-        "ordinary committed value after close",
-        &observed[0],
-        &Some(ordinary_value),
-    )?;
-    expect_eq(
-        "version committed value after close",
-        &observed[1],
-        &Some(version_value),
-    )?;
+    assert!(precreated.prepare_modified().await.is_err());
+    assert!(precreated.commit_modified(Vec::new()).await.is_err());
+    let observed = observer.query(vec![
+        TableKV::new(Atom::from(BTREE), ordinary_key.clone(), None),
+        TableKV::new(Atom::from(MEMORY_WAL), version_key, None),
+    ]).await;
+    assert_eq!(observed, vec![None, None]);
 
     expect_eq(
         "close lifecycle produced count",
         &fixture.tr_manager.produced_transaction_total(),
-        &(produced_before + 4),
+        &(produced_before + 3),
     )?;
     expect_eq(
         "close lifecycle consumed count",
         &fixture.tr_manager.consumed_transaction_total(),
-        &(consumed_before + 4),
+        &(consumed_before + 3),
     )?;
     expect_eq(
         "close lifecycle final transaction registry",
@@ -798,20 +770,19 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
     expect_eq(
         "close lifecycle WAL append count",
         &fixture.logger.append_total_count(),
-        &(append_before + 1),
+        &(append_before + 2),
     )?;
     expect_eq(
         "close lifecycle confirmation accounting",
         &confirmation_accounting_snapshot(&fixture.logger).await?,
-        &(confirmation_before + 1),
+        &(confirmation_before + 2),
     )?;
 
     drop(observer);
     assert!(closing.await.map_err(|e| e.to_string())?);
     assert!(fixture.db.close(None).await.map_err(|e| e.to_string())?);
     assert!(matches!(fixture.db.close_status(), pi_db::db::CloseStatus::Closed));
-    assert_eq!(fixture.logger.waiting_confirm_count().await, 0);
-    assert_eq!(fixture.logger.confirm_total_count(), fixture.logger.append_total_count());
+    assert_eq!(confirmation_accounting_snapshot(&fixture.logger).await?, append_before + 2);
     verify_management_queries_after_close(fixture, "Closed").await?;
     require(
         fixture
@@ -822,79 +793,30 @@ async fn verify_close_contract(fixture: &Fixture) -> TestResult<()> {
     )
 }
 
-/// 纯观察可读取原注册表，B 树表（B-tree table）统计不能再打开读事务。
-async fn verify_management_queries_after_close(
-    fixture: &Fixture,
-    phase: &str,
-) -> TestResult<()> {
+/// 所有业务入口在等待中和终态都使用现有签名的拒绝出口。
+async fn verify_management_queries_after_close(fixture: &Fixture, phase: &str) -> TestResult<()> {
+    let db = &fixture.db;
+    for name in [BTREE, MEMORY_VOLATILE, MEMORY_WAL, META_TABLE, "missing"] {
+        let table = Atom::from(name);
+        assert!(!db.is_exist(&table).await, "{phase}: {name}");
+        assert_eq!(db.table_path(&table).await, None);
+        assert_eq!(db.is_ordered_table(&table).await, None);
+        assert_eq!(db.is_persistent_table(&table).await, None);
+        assert_eq!(db.table_record_size(&table).await, None);
+        assert_eq!(db.table_cache_size(&table).await, None);
+    }
+    assert_eq!(db.table_size().await, 0);
+    assert!(db.tables().await.is_empty());
+    assert!([db.db_path(), db.tables_meta_path(), db.tables_path()].iter().all(|p| p.as_os_str().is_empty()));
     let table = Atom::from(BTREE);
-    assert_eq!(fixture.db.table_record_size(&table).await, None);
-    assert!(fixture.db.is_exist(&table).await);
-    assert!(fixture.db.query_with_version(table.clone(), encode_usize(1)).await.is_err());
-    assert_eq!(fixture.db.ready_collect_table(&table).await.unwrap_err().kind(), ErrorKind::NotConnected);
-    assert_eq!(fixture.db.collect_table(&table).await.unwrap_err().kind(), ErrorKind::NotConnected);
-    assert_eq!(fixture.db.append_new_commit_log().await.unwrap_err().kind(), ErrorKind::NotConnected);
-    assert_eq!(fixture.db.report_transaction_info().await.unwrap_err().kind(), ErrorKind::NotConnected);
+    assert!(db.query_with_version(table.clone(), encode_usize(1)).await.is_err());
+    for e in [db.ready_collect_table(&table).await.unwrap_err(), db.collect_table(&table).await.unwrap_err(),
+              db.append_new_commit_log().await.unwrap_err(), db.report_transaction_info().await.unwrap_err()] {
+        assert_eq!(e.kind(), ErrorKind::NotConnected);
+    }
     #[cfg(target_os = "linux")]
-    assert!(!fixture.db.cleanup_buffer_after_collect_table());
-    expect_eq(
-        &format!("{phase} Meta path derivation"),
-        &fixture.db.tables_meta_path(),
-        &&*fixture.db.db_path().join(META_TABLE),
-    )?;
-    expect_eq(
-        &format!("{phase} user-table path derivation"),
-        &fixture.db.tables_path(),
-        &&*fixture.db.db_path().join(".tables"),
-    )?;
-    expect_eq(
-        &format!("{phase} table count"),
-        &fixture.db.table_size().await,
-        &5usize,
-    )?;
-    expect_table_names(
-        &fixture.db,
-        &[META_TABLE, MEMORY_VOLATILE, MEMORY_WAL, LOG_WRITE, BTREE],
-    )
-    .await?;
-
-    expect_eq(
-        &format!("{phase} existing table"),
-        &fixture.db.is_exist(&Atom::from(MEMORY_WAL)).await,
-        &true,
-    )?;
-    expect_eq(
-        &format!("{phase} Btree path"),
-        &fixture.db.table_path(&Atom::from(BTREE)).await,
-        &Some(fixture.db.tables_path().join(BTREE).join("table.dat")),
-    )?;
-    expect_eq(
-        &format!("{phase} volatile Memory persistence"),
-        &fixture
-            .db
-            .is_persistent_table(&Atom::from(MEMORY_VOLATILE))
-            .await,
-        &Some(false),
-    )?;
-    expect_eq(
-        &format!("{phase} Btree ordering"),
-        &fixture.db.is_ordered_table(&Atom::from(BTREE)).await,
-        &Some(true),
-    )?;
-    expect_eq(
-        &format!("{phase} Meta record count"),
-        &fixture.db.table_record_size(&Atom::from(META_TABLE)).await,
-        &Some(4),
-    )?;
-    require(
-        fixture
-            .db
-            .table_cache_size(&Atom::from(META_TABLE))
-            .await
-            .is_some_and(|size| size > 0),
-        &format!("{phase} Meta cache bytes were absent or zero"),
-    )?;
-    assert_absent_table_queries(fixture, &Atom::from(LOG_ORDERED), phase, 5).await
+    assert!(!db.cleanup_buffer_after_collect_table());
+    Ok(())
 }
 
 /// 等待 listener 回调实际交付一个含报告请求的批次。
@@ -953,7 +875,7 @@ fn encode_usize(value: usize) -> Binary {
 ///
 /// 指标 API 分开暴露两个计数，直接各读一次可能撞上转移中间态。这里仅在确认累计值前后
 /// 一致时接受夹在中间的 waiting 读数，从而得到某一稳定瞬间的守恒总量；不等待队列清空，
-/// 真正等待关闭后的确认数量另行独立断言。
+/// 最终确认由提交日志记录器自行推进。
 async fn confirmation_accounting_snapshot(logger: &CommitLogger) -> TestResult<usize> {
     let deadline = Instant::now() + OBSERVATION_TIMEOUT;
     loop {

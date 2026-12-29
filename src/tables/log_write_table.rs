@@ -14,7 +14,6 @@
 //! 完整结构、锁序、生命周期、恢复链及当前非最终边界见
 //! [LOG-WRITE-INTERNAL-001](../../docs/LOG_WRITE_TABLE_INTERNAL_CONTRACT.md#log-write-table-internal-contract-index)。
 
-use crate::db::shutdown::{self, CloseControl, Group, ManagedTable};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -224,20 +223,6 @@ impl<
                                      is_checksum: bool,
                                      waits_limit: usize,
                                      wait_timeout: usize) -> Self {
-        Self::new_with_owner(rt, path, name, log_file_limit, block_limit, init_log_file_index, load_buf_len, is_checksum, waits_limit, wait_timeout, None).await
-    }
-
-    pub(crate) async fn new_with_owner<P: AsRef<Path>>(rt: MultiTaskRuntime<()>,
-                                     path: P,
-                                     name: Atom,
-                                     log_file_limit: usize,
-                                     block_limit: usize,
-                                     init_log_file_index: Option<usize>,
-                                     load_buf_len: u64,
-                                     is_checksum: bool,
-                                     waits_limit: usize,
-                                     wait_timeout: usize,
-                                     owner: Option<&Arc<CloseControl>>) -> Self {
         let root = Mutex::new(OrdMap::new(None));
         let prepare = Mutex::new(XHashMap::default());
 
@@ -260,7 +245,6 @@ impl<
                 let waits_size = AtomicUsize::new(0);
                 let collecting = AtomicBool::new(false);
                 let inner = InnerLogWriteTable {
-                    managed: owner.map(ManagedTable::new),
                     name: name.clone(),
                     root,
                     prepare,
@@ -298,38 +282,12 @@ impl<
 
                 // 启动永久定时 collector。任务捕获 table clone，因此 drop registry/manager 不会
                 // 单独终止它或立即释放 LogFile；当前只随专用 runtime/进程结束，没有 join 回执。
-                if let Some(owner) = owner {
-                    // 待回写的事务本身保活表；单为将来关闭文件不应保活整个表及缓存。
-                    let pending = Arc::downgrade(&table.0);
-                    owner.register_table(None, move || async move {
-                        if let Some(inner) = pending.upgrade() {
-                            let closing = LogWriteTable(inner);
-                            if !closing.0.waits.lock().await.is_empty() {
-                                let _ = collect_waits(&closing, None).await;
-                            }
-                        }
-                    }.boxed());
-                }
-                let actor = owner.map(|db| db.track(Group::Workers));
-                let stop = owner.map(|db| db.stopping());
-                let weak = Arc::downgrade(&table.0);
-                // 单独构造的表仍由原后台任务持有；管理器创建的表只在实际回写时升级弱引用。
-                let keep = owner.is_none().then(|| table.clone());
-                let timer = table.0.rt.clone();
-                let interval = table.0.wait_timeout;
-                let started = table.0.rt.spawn(async move {
-                    let _actor = actor;
-                    let _keep = keep;
-                    while shutdown::next_tick(&timer, interval, stop.as_ref()).await {
-                        let Some(inner) = weak.upgrade() else { break; };
-                        let table_copy = LogWriteTable(inner);
-                        let table_ref = &table_copy;
-                        let _active = if let Some(db) = _actor.as_ref().map(|w| w.control()) {
-                            let Some(work) = db.admit() else { break; };
-                            Some(work)
-                        } else { None };
+                let table_copy = table.clone();
+                let _ = table.0.rt.spawn(async move {
+                    let table_ref = &table_copy;
+                    loop {
                         match collect_waits(table_ref,
-                                            None).await {
+                                            Some(table_copy.0.wait_timeout)).await {
                             Err((collect_time, statistics)) => {
                                 error!("Collect only writable table failed, table: {:?}, time: {:?}, statistics: {:?}, reason: out of time",
                                     table_copy.name().as_str(),
@@ -345,9 +303,6 @@ impl<
                         }
                     }
                 });
-                if let (Err(e), Some(m)) = (started, table.0.managed.as_ref()) {
-                    m.report("启动表回写", table.name(), table.path().map(Path::to_path_buf), None, None, Arc::new(e));
-                }
 
                 table
             },
@@ -360,7 +315,6 @@ struct InnerLogWriteTable<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > {
-    managed: Option<ManagedTable>,
     name:           Atom,                                                                                                   // 逻辑表名。
     root:           Mutex<OrdMap<Tree<Binary, Binary>>>,                                                                    // 内部已提交 upsert 根；启动加载和在线 commit 都会更新，公开读不暴露。
     prepare:        Mutex<XHashMap<Guid, PreparedActions>>,                                                                 // TID -> 已预留 upsert 动作。
@@ -657,11 +611,7 @@ impl<
                 let table_copy = tr.0.table.clone();
                 // spawn 失败被当前实现忽略，属于已归档的环境/runtime 失效边界
                 // LIMIT-ROOT-WAL-IO-001；本轮只记录，不扩大 LogWrite 修改范围。
-                let work = table_copy.0.managed.as_ref().and_then(|m| m.owner.upgrade()).map(|db| db.track(Group::Work));
-                let failure_tid = tr.get_transaction_uid();
-                let failure_cid = tr.get_commit_uid();
-                if let Err(e) = self.0.table.0.rt.spawn(async move {
-                    let _work = work;
+                let _ = self.0.table.0.rt.spawn(async move {
                     let mut size = 0;
                     for (key, action) in &actions {
                         match action {
@@ -699,13 +649,7 @@ impl<
                             },
                         }
                     }
-                }) {
-                    let message = format!("投递已提交的表回写失败：{e}");
-                    if let Some(m) = self.0.table.0.managed.as_ref() {
-                        m.report("投递表回写", self.0.table.name(), self.0.table.path().map(Path::to_path_buf), failure_tid, failure_cid, Arc::new(e));
-                    }
-                    return Err(KVTableTrError::new_transaction_error(ErrorLevel::Fatal, message));
-                }
+                });
             }
 
             Ok(())
@@ -1490,15 +1434,6 @@ async fn collect_waits<
             bytes_len,
             e);
 
-            if let Some(m) = &table.0.managed {
-                let cause: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
-                for (tr, _) in &waits {
-                    m.report("表日志落盘", table.name(), table.path().map(Path::to_path_buf), tr.get_transaction_uid(), tr.get_commit_uid(), cause.clone());
-                }
-                if waits.is_empty() {
-                    m.report("表日志落盘", table.name(), table.path().map(Path::to_path_buf), None, None, cause);
-                }
-            }
             return Err((now.elapsed(), (trs_len, keys_len, bytes_len)));
         }
     }

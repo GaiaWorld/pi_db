@@ -107,7 +107,7 @@ struct GatedCommitLogger {
 
 struct FlushGate {
     armed: AtomicBool,
-    hold_confirm: AtomicBool,
+    hold_confirm: Mutex<Option<Guid>>,
     pending_uid: Mutex<Option<Guid>>,
     entered_tx: AsyncSender<(Guid, usize)>,
     release_rx: AsyncReceiver<()>,
@@ -163,7 +163,7 @@ fn gated_commit_logger(inner: CommitLogger) -> (GatedCommitLogger, FlushGateCont
     let (release_tx, release_rx) = async_bounded(1);
     let gate = Arc::new(FlushGate {
         armed: AtomicBool::new(false),
-        hold_confirm: AtomicBool::new(false),
+        hold_confirm: Mutex::new(None),
         pending_uid: Mutex::new(None),
         entered_tx,
         release_rx,
@@ -256,7 +256,10 @@ impl AsyncCommitLog for GatedCommitLogger {
     }
 
     fn confirm(&self, commit_uid: Self::Cid) -> BoxFuture<'static, IoResult<()>> {
-        if !self.gate.hold_confirm.swap(false, Ordering::AcqRel) { return self.inner.confirm(commit_uid); }
+        let mut held = self.gate.hold_confirm.lock().unwrap();
+        if held.as_ref() != Some(&commit_uid) { return self.inner.confirm(commit_uid); }
+        held.take();
+        drop(held);
         let logger = self.clone();
         async move {
             let checkpoint = logger.inner.check_point_of(commit_uid.clone()).await.unwrap();
@@ -372,9 +375,9 @@ fn test_manager_rotation_writes_transaction_wal_to_registered_checkpoint() {
     fs::remove_dir_all(&root).expect("cleaning manager WAL rotation root must succeed");
 }
 
-/// 外部日志器已完成真实文件操作且计数归零，但尚未交回结果；不能提前关闭或丢失原检查点。
+/// 已登记写根的真实 WAL 刷新可拖住关闭。数据进入 B 树后，独立的日志确认可以稍后完成。
 #[test]
-fn test_shutdown_waits_for_confirm_result_after_checkpoint_removal() {
+fn test_shutdown_waits_for_btree_wal_flush_and_releases_file_before_external_confirmation() {
     let path = unique_temp_root("shutdown-confirm");
     let owned = path.clone();
     let result = run_on_runtime(RUNTIME_TIMEOUT, move |rt| async move {
@@ -383,31 +386,87 @@ fn test_shutdown_waits_for_confirm_result_after_checkpoint_removal() {
         let table = Atom::from("close-confirm-table");
         tr.create_table(table.clone(), KVTableMeta::new(KVDBTableType::BtreeOrdTab, true, EnumType::Usize, EnumType::Usize), false)
             .await.map_err(|e| e.to_string())?;
-        let token = tr.prepare_modified().await.map_err(|e| format!("{e:?}"))?;
-        let cid = tr.get_commit_uid().unwrap(); let tid = tr.get_transaction_uid().unwrap();
-        gate.gate.hold_confirm.store(true, Ordering::Release);
-        tr.commit_modified(token).await.map_err(|e| format!("{e:?}"))?;
-        let closed = db.close(None);
-        let (observed, cp) = gate.wait_until_entered().await?;
+        tr.commit_modified(tr.prepare_modified().await.unwrap()).await.unwrap();
+        let writer = writable_transaction_for(&db, "shutdown-confirm-writer")?;
+        let key = encode_usize(71);
+        let value = encode_usize(1237);
+        writer.upsert(vec![TableKV::new(table.clone(), key.clone(), Some(value.clone()))])
+            .await.map_err(|e| format!("{e:?}"))?;
+        let token = writer.prepare_modified().await.unwrap();
+        let cid = writer.get_commit_uid().unwrap();
+        let file = db.table_path(&table).await.unwrap();
+        gate.arm()?;
+        *gate.gate.hold_confirm.lock().unwrap() = Some(cid.clone());
+        let before_flush = async {
+            let (observed, _) = gate.wait_until_entered().await?;
+            assert_eq!(observed, cid);
+            let closed = db.close(None);
+            assert!(!db.close(Some(Duration::from_millis(2))).await.map_err(|e| e.to_string())?);
+            assert!(matches!(redb::Database::open(&file), Err(redb::DatabaseError::DatabaseAlreadyOpen)));
+            gate.release().await?;
+            Ok::<_, String>(closed)
+        };
+        let (committed, closed) = futures::join!(writer.commit_modified(token), before_flush);
+        committed.map_err(|e| format!("{e:?}"))?;
+        let closed = closed?;
+        let (observed, _) = gate.wait_until_entered().await?;
         assert_eq!(observed, cid);
-        assert_eq!(logger.waiting_confirm_count().await, 0);
         assert_eq!(logger.check_point_of(cid.clone()).await, None);
-        assert!(matches!(db.close_status(), pi_db::db::CloseStatus::Closing));
-        assert!(!db.close(Some(Duration::from_millis(3))).await.map_err(|e| e.to_string())?);
+        assert!(db.close(Some(Duration::from_secs(5))).await.map_err(|e| e.to_string())?);
+        assert!(closed.await.unwrap());
+        assert!(matches!(db.close_status(), pi_db::db::CloseStatus::Closed));
+        let disk = redb::ReadOnlyDatabase::open(file).map_err(|e| e.to_string())?;
+        {
+            use redb::{ReadableDatabase, ReadableTable};
+            let read = disk.begin_read().unwrap();
+            let data = read.open_table(redb::TableDefinition::<Binary, Binary>::new("$default")).unwrap();
+            assert_eq!(data.get(&key).unwrap().unwrap().value(), value);
+        }
+        disk.close().map_err(|e| e.to_string())?;
         gate.release().await?;
-        let error = closed.await.unwrap_err();
-        assert_eq!(error.causes().len(), 1, "{error}");
-        let failure = &error.causes()[0];
-        assert_eq!(failure.transaction_id, Some(tid));
-        assert_eq!(failure.commit_id, Some(cid));
-        assert_eq!(failure.checkpoint, Some(cp));
-        assert_eq!(failure.source.downcast_ref::<IoError>().unwrap().to_string(), "外部日志器在移除检查点后返回错误");
-        let again = db.close(None).await.unwrap_err();
-        assert!(std::ptr::eq(error.causes(), again.causes()));
-        redb::ReadOnlyDatabase::open(db.table_path(&table).await.unwrap()).and_then(|db| db.close()).map_err(|e| e.to_string())?;
+        assert!(db.close(None).await.unwrap());
+        assert_eq!(db.table_path(&table).await, None);
         Ok(())
     });
     let _ = fs::remove_dir_all(&path);
+    result.unwrap();
+}
+
+/// 仅写内存表的事务已开始写自己的根日志；即使刷新暂停，独立 B 树文件仍可关闭和重开。
+#[test]
+fn non_btree_commit_awaiting_its_own_wal_does_not_hold_files() {
+    let path = unique_temp_root("shutdown-memory-wal");
+    let owned = path.clone();
+    let result = run_on_runtime(RUNTIME_TIMEOUT, move |rt| async move {
+        let (db, _, _, gate) = build_gated_database(&rt, &owned).await?;
+        let ddl = writable_transaction_for(&db, "create independent tree and memory table")?;
+        for (name, kind) in [("held-tree", KVDBTableType::BtreeOrdTab), ("only-memory", KVDBTableType::MemOrdTab)] {
+            ddl.create_table(Atom::from(name), KVTableMeta::new(kind, true, EnumType::Usize, EnumType::Usize), false)
+                .await.map_err(|e| e.to_string())?;
+        }
+        ddl.commit_modified(ddl.prepare_modified().await.unwrap()).await.unwrap();
+        let file = db.table_path(&Atom::from("held-tree")).await.unwrap();
+        let writer = writable_transaction_for(&db, "only the memory table")?;
+        writer.upsert(vec![TableKV::new(Atom::from("only-memory"), encode_usize(1), Some(encode_usize(2)))])
+            .await.unwrap();
+        let token = writer.prepare_modified().await.unwrap();
+        let cid = writer.get_commit_uid().unwrap();
+        gate.arm()?;
+        let observe = async {
+            assert_eq!(gate.wait_until_entered().await?.0, cid);
+            let done = db.close(Some(Duration::from_millis(800))).await.map_err(|e| e.to_string())?;
+            let reopened = redb::Database::open(&file).and_then(|engine| engine.close());
+            gate.release().await?;
+            Ok::<_, String>((done, reopened))
+        };
+        let (commit, observed) = futures::join!(writer.commit_modified(token), observe);
+        commit.map_err(|e| format!("{e:?}"))?;
+        let (done, reopened) = observed?;
+        assert!(done, "只写内存表的在途提交不能阻塞 B 树关闭");
+        reopened.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    if result.is_ok() { fs::remove_dir_all(path).unwrap(); }
     result.unwrap();
 }
 

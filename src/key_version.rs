@@ -417,29 +417,21 @@ impl KeyVersionRegistry {
     /// 启动唯一固定周期 TTL 任务。TTL 关闭时 receiver 为 None，不创建任务。
     pub(crate) fn start_ttl_task(&self,
                                  rt: MultiTaskRuntime<()>,
-                                 receiver: Option<Receiver<()>>,
-                                 close: &Arc<crate::db::shutdown::CloseControl>) -> std::io::Result<()> {
+                                 receiver: Option<Receiver<()>>) {
         let Some(receiver) = receiver else {
-            return Ok(());
+            return;
         };
         let weak = Arc::downgrade(&self.0);
         let task_rt = rt.clone();
-        let work = close.track(crate::db::shutdown::Group::Workers);
-        let stop = close.stopping();
-        rt.spawn(async move {
-            let _work = work;
-            let run = ttl_loop(task_rt, weak, receiver, _work.control());
-            let stopped = stop.recv();
-            futures::pin_mut!(run, stopped);
-            let _ = select(stopped, run).await;
-        })?;
-        Ok(())
+        let _ = rt.spawn(async move {
+            ttl_loop(task_rt, weak, receiver).await;
+        });
     }
 }
 
 async fn ttl_loop(rt: MultiTaskRuntime<()>,
                   registry: Weak<InnerKeyVersionRegistry>,
-                  receiver: Receiver<()>, close: &Arc<crate::db::shutdown::CloseControl>) {
+                  receiver: Receiver<()>) {
     let Some(initial) = registry.upgrade() else {
         return;
     };
@@ -464,7 +456,6 @@ async fn ttl_loop(rt: MultiTaskRuntime<()>,
         let Some(registry_ref) = registry.upgrade() else {
             break;
         };
-        let Some(_round_work) = close.admit() else { break; };
         round = round.saturating_add(1);
         let statistics = collect_ttl_round(&rt, &registry_ref, round).await;
         drop(registry_ref);

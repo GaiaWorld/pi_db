@@ -37,8 +37,7 @@ redb 5 的 `Key` 和 `Value`。键使用合法的 BON 编码，按 BON 值比较
 
 启动的 `IOResult` 当前只覆盖明确传播的 TTL 配置、目录创建、表名校验、部分批量装配及根 WAL
 repair 错误，并不覆盖全部失败。Meta/持久表构造和受信元数据 decoder 仍有 panic 分支；异步
-批量加载中的表任务 panic 或 runtime 拒绝任务时，共享完成值可能不再推进，startup future
-可能持续等待。失败前创建的目录、文件、表对象或 collector 也不会自动 rollback。普通文件
+批量开表的任务异常或投递失败会通过启动错误返回。失败前创建的目录或文件可能保留。普通文件
 阻断数据库目录的 Linux 真实专项已证明目录错误保留 `NotADirectory`，且不会调用 listener、
 创建事务或写根 WAL；损坏 Meta/redb 的 panic/挂起策略仍分别由 `FIND-CODEC-001` 和
 `FIND-CTOR-001` 管理，当前不是最终或最佳错误模型，不能把现状 panic/挂起当作稳定 API 契约。
@@ -145,30 +144,46 @@ sanitizer 或基准。未来下游准备启用该表时，必须先重新冻结 
 ### 如何安全关闭一个数据库实例（database instance）
 
 `db.close(None)` 在调用时就停止接纳新工作，返回可独立等待的对象（future）。即使丢弃它，
-关闭也会继续。所有副本等待同一轮。若手上还有根事务（root transaction），先发起关闭，再按
-原约定提交、回滚或释放；迭代流（stream）也要读到 `None` 或释放。别一边持有未完成工作一边等它结束。
+关闭也会继续。所有副本等待同一轮。先保存后续要用的文件路径，完成业务读写和预提交，再发起关闭。
+如果手里还有已登记的持久化 B 树写事务，可以在等待关闭前提交已有的预提交结果，或按原事务协议回滚。
 
 ```rust
+let prepared = writer.prepare_modified().await?;
 let closed = db.close(None);
-drop(unused_transaction); // 已取得、尚未预提交且不再使用的根事务（root transaction）
+writer.commit_modified(prepared).await?; // writer 已对本实例的持久化 B 树执行写操作
 assert!(closed.await?);
 ```
 
 | 调用结果 | 含义 |
 | --- | --- |
-| `Ok(true)` | 本库已完成已受理工作、表回写、根前导日志（WAL）确认和事件交付，并逐一显式关闭了本库的 B 树表（B-tree table）引擎。 |
+| `Ok(true)` | 已登记的持久化 B 树写事务已结束，已受理的 B 树操作和最后一批回写已完成，每个 B 树文件均已显式关闭。 |
 | `Ok(false)` | 只有本次等待到期。可再次等待或用 `close_status()` 同步查看。 |
 | `Err(CloseError::Initializing)` | 这次调用早于启动完成，没有发起关闭。即使稍后才等待，仍是这次错误。 |
 | `Err(CloseError::Failed(_))` | 本轮结束，但至少一项失败或无法确认结果。通过 `causes()` 读取每项原因，保留相关文件和日志。重复调用返回同一份结果。 |
 
 `None` 等到终态（terminal state），`Some(Duration::ZERO)` 在调用点看一次；其它时长从调用点起算，
 按终态（terminal state）实际发布时刻裁决。正时长需要运行时（runtime）启用并持续驱动定时器（timer）。
-同步回调（callback）可发起关闭，把等待交给别处。结果无法证明已停止读写时保持 `Closing`。
+同步回调（callback）可发起关闭，把等待交给别处。仍有在途 B 树工作时，实例保持 `Closing`。
 本库不停止共享运行时（runtime）、外部日志器（logger）或宿主的采集任务。
 
-从 `Closing` 起，新 `transaction()` 返回 `None`；独立的版本查询、日志轮换、表整理和事件请求返回错误。
-路径、表清单、内存中的属性仍可读；B 树表（B-tree table）的 `table_record_size` 返回 `None`，
-不为统计重新打开文件。用 `is_exist` 区分缺表。Linux 上 `cleanup_buffer_after_collect_table` 返回 `false`。
+从 `Closing` 起，建表、表读写、元信息查询、新预提交和维护操作都立即拒绝，包括通过旧事务发起的调用。
+有错误通道的接口区分正在关闭、关闭成功和关闭失败。其它接口保留原签名，按类型返回 `None`、`false`、
+零、空列表、空路径或与输入等长的逐键 `None`。已取得的键流和值流在下一次读取时终止，已交付的前缀仍有效。
+已受理的 B 树点读会交付结果，包括尚在等待表注册表或引擎读锁的点读。空闲读事务、已经返回的流、
+非持久化事务及仅操作其它表的事务均不保活文件。已登记的持久化 B 树写事务无人完成时，实例保持
+`Closing`，限时等待可返回 `Ok(false)`。对已登记根的非空普通提交，事务自己的根前导日志（WAL）
+追加并刷新成功后取得落盘凭据。事务结束后，关闭执行者写清 B 树并逐一关闭文件。
+其它表的回写、文件切换、外部日志器的最终确认和事件交付均按各自原有流程推进，均不参与关闭结果。
+
+宿主提供的日志接收器（`log::Log`）须快速返回。慢磁盘或网络输出由宿主在回调之外处理。
+宿主启用 `pi_db::close=info` 可收到每个实例一条开始记录和一条最终记录。成功用信息（info）级别，
+失败用警告（warn）级别并包含各项原因。通过 `database_id`、数据库目录和开始时间区分并行实例及同路径重开。
+重复等待、等待到期和初始化中的关闭拒绝都不会生成另一对起止记录。
+
+宿主启用 `pi_db::redb_close=info` 后，每个 B 树文件开始关闭会记录 `status=closing`，成功记录
+`status=closed`，失败发出警告（warn）并记录 `status=failed` 和原始原因。按 `database_id`、文件路径和
+`engine_id` 配对，使用 `started_unix_ms` 查看开始时间，使用 `elapsed_us` 查看包括取得引擎所有权在内的耗时。
+只有开始记录时，该文件还没有对应的结束记录。读快照关闭错误另以 `redb::ReadTransaction::close` 标明表名和快照类型。
 
 `startup_with_listener` 使用无界事件通道和单个长期 runtime 任务串行调用同步回调。持续有事件
 时每批最多 3072 项并在满批后立即交付；不足上限时会等待最多五轮 10ms 空闲窗口再交付，因此

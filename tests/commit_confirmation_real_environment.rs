@@ -675,20 +675,10 @@ async fn phase_fault(rt: MultiTaskRuntime<()>, root: PathBuf) -> TestResult<()> 
 
     let cid = failed_transaction.get_commit_uid().expect("日志已实际追加，必须有 CID");
     let checkpoint = logger.check_point_of(cid.clone()).await.expect("未确认 WAL 必须仍有检查点");
-    let error = db.close(None).await.expect_err("表文件写入失败不得公布关闭成功");
-    let details = error.causes();
-    assert_eq!(details.len(), 1, "{error}");
-    let item = &details[0];
-    assert_eq!(item.table.as_ref().map(|name| name.as_str()), Some(TABLE_NAME));
-    assert_eq!(item.path.as_ref(), Some(&table_path));
-    assert_eq!(item.transaction_id, failed_transaction.get_transaction_uid());
-    assert_eq!(item.commit_id.as_ref(), Some(&cid));
-    assert_eq!(item.checkpoint, Some(checkpoint));
-    assert!(item.engine_id.is_some());
-    let repeated = db.close(Some(Duration::ZERO)).await.unwrap_err();
-    assert!(std::ptr::eq(details, repeated.causes()));
+    assert!(db.close(None).await.map_err(|e| format!("非 B 树表错误不应影响关库：{e}"))?);
+    assert_eq!(logger.check_point_of(cid).await, Some(checkpoint));
     assert_eq!(logger_state(&logger).await, failed_state);
-    println!("confirmation fault evidence: table={table_file:?}, table_len={table_len_before}, logger={failed_state:?}, bak_count={bak_after}, captured_errors={storage_errors:?}, close={error}");
+    println!("confirmation fault evidence: table={table_file:?}, table_len={table_len_before}, logger={failed_state:?}, bak_count={bak_after}, captured_errors={storage_errors:?}");
     Ok(())
 }
 

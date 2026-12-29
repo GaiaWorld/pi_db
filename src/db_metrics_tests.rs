@@ -57,6 +57,33 @@ fn test_listener_close_before_running_remains_rejected_after_startup() {
     use futures::FutureExt;
     use crate::db::{CloseError, CloseStatus};
     use crate::utils::KVDBEvent;
+    // 日志接收器为进程全局，此案例独占子进程，在真正的同步回调里观察实例状态。
+    const CHILD: &str = "PI_DB_TEST_STARTUP_PUBLICATION_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::metrics_tests::test_listener_close_before_running_remains_rejected_after_startup"])
+            .env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    struct StartupLog {
+        instance: async_channel::Receiver<RealDb>,
+        seen: async_channel::Sender<Option<CloseStatus>>,
+    }
+    impl log::Log for StartupLog {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool { meta.target() == "pi_db::db" && meta.level() == log::Level::Info }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) && record.args().as_str() == Some("Startup db succeeded") {
+                self.seen.try_send(self.instance.try_recv().ok().map(|db| db.close_status())).unwrap();
+            }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: std::sync::OnceLock<StartupLog> = std::sync::OnceLock::new();
+    let (watch, instance) = async_channel::bounded(1);
+    let (seen, observations) = async_channel::unbounded();
+    log::set_logger(CAPTURE.get_or_init(|| StartupLog { instance, seen })).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
     let root = TempRoot::new("close-before-running").unwrap();
     let path = root.path().to_owned();
     run_on_runtime(TEST_TIMEOUT, move |rt| async move {
@@ -76,6 +103,7 @@ fn test_listener_close_before_running_remains_rejected_after_startup() {
         }));
         let early = async {
             let db = entered.recv().await.unwrap();
+            watch.try_send(db.clone()).unwrap();
             db.report_transaction_info().await.unwrap();
             let calls = rx.recv().await.unwrap();
             assert!(matches!(db.close_status(), CloseStatus::Initializing));
@@ -85,8 +113,218 @@ fn test_listener_close_before_running_remains_rejected_after_startup() {
         let (started, calls) = futures::join!(start, early);
         let db = started.map_err(|e| e.to_string())?;
         assert!(matches!(db.close_status(), CloseStatus::Running));
+        let mut logged = Vec::new();
+        while let Ok(state) = observations.try_recv() { logged.push(state); }
+        assert!(matches!(logged.as_slice(), [Some(CloseStatus::Running)]), "启动成功日志的数量或发布时状态不对：{logged:?}");
         for call in calls { assert!(matches!(call.await, Err(CloseError::Initializing))); }
         assert!(db.close(None).await.map_err(|e| e.to_string())?);
+        Ok(())
+    }).unwrap();
+}
+
+/// 整库只发布一对起止日志。等待者重复加入、到期或退出均不会增加记录。
+#[test]
+fn database_lifecycle_logs_mark_each_instance_once_on_success_or_failure() {
+    const CHILD: &str = "PI_DB_TEST_DATABASE_CLOSE_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::metrics_tests::database_lifecycle_logs_mark_each_instance_once_on_success_or_failure"])
+            .env(CHILD, "1").status().unwrap();
+        assert!(child.success());
+        return;
+    }
+    struct Capture(async_channel::Sender<(log::Level, String)>);
+    impl log::Log for Capture {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool { meta.target() == "pi_db::close" }
+        fn log(&self, row: &log::Record<'_>) {
+            if self.enabled(row.metadata()) { self.0.try_send((row.level(), row.args().to_string())).unwrap(); }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+    let (send, events) = async_channel::unbounded();
+    log::set_logger(CAPTURE.get_or_init(|| Capture(send))).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    let temp = TempRoot::new("whole-database-close-log").unwrap();
+    let path = temp.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        use futures::{FutureExt, future::{select, Either}};
+        let mut ids = BTreeSet::new();
+        for fail in [false, true] {
+            let base = path.join(if fail { "failed" } else { "succeeded" });
+            fs::create_dir_all(&base).unwrap();
+            let directory = base.join("database");
+            let db = build_database(&rt, &base).await?;
+            let table = Atom::from(BTREE_TABLE);
+            let root = writable_transaction(&db, "hold B-tree while observing close")?;
+            root.create_table(table.clone(), table_meta(KVDBTableType::BtreeOrdTab), false).await.map_err(|e| e.to_string())?;
+            let Some(super::KVDBTable::BtreeOrdTab(tree)) = db.get_table(&table).await else { panic!("B 树须已建好"); };
+            let native_writer = fail.then(|| tree.held_native_writer());
+            let prepared = root.prepare_modified().await.map_err(|e| format!("{e:?}"))?;
+            let done = db.close(None);
+            assert!(!db.close(Some(Duration::ZERO)).await.unwrap());
+            let next = || async {
+                let event = events.recv().boxed();
+                match select(event, rt.timeout(1500)).await {
+                    Either::Left((Ok(row), _)) => row,
+                    _ => panic!("整库关闭缺少对应日志"),
+                }
+            };
+            let (level, start) = next().await;
+            assert_eq!(level, log::Level::Info);
+            assert!(start.contains("status=closing") && start.contains(&format!("{directory:?}")));
+            let id = start.split_whitespace().find(|s| s.starts_with("database_id=")).unwrap();
+            assert!(ids.insert(id.to_owned()));
+            let stamp = start.split_whitespace().find(|s| s.starts_with("started_unix_ms=")).unwrap();
+            assert!(!db.close(Some(Duration::from_millis(2))).await.unwrap());
+            assert!(events.try_recv().is_err());
+            root.commit_modified(prepared).await.map_err(|e| format!("{e:?}"))?;
+            let answer = done.await;
+            assert_eq!(answer.is_err(), fail);
+            let (level, end) = next().await;
+            assert_eq!(level, if fail { log::Level::Warn } else { log::Level::Info });
+            assert!(end.contains(if fail { "status=failed" } else { "status=closed" }));
+            assert!(end.contains(id) && end.contains(stamp) && end.contains(&format!("{directory:?}")));
+            let elapsed: u128 = end.split_whitespace().find_map(|s| s.strip_prefix("elapsed_us=")).unwrap().parse().unwrap();
+            assert!(elapsed >= 2_000);
+            if let Err(error) = answer {
+                let [cause] = error.causes() else { panic!("应保留唯一原生错误：{error}"); };
+                assert!(matches!(cause.source.downcast_ref::<redb::DatabaseError>(), Some(redb::DatabaseError::TransactionInProgress)));
+                assert_eq!(cause.table, Some(table.clone()));
+                assert!(end.contains(table.as_str()) && end.contains(&cause.source.to_string()));
+                assert!(db.report_transaction_info().await.unwrap_err().to_string().contains("关闭失败"));
+                let repeated = db.close(None).await.unwrap_err();
+                assert!(std::ptr::eq(error.causes(), repeated.causes()));
+            }
+            drop(native_writer);
+            assert_eq!(db.close(None).await.is_err(), fail);
+            assert!(events.try_recv().is_err());
+        }
+        Ok(())
+    }).unwrap();
+}
+
+/// 普通、脏读和版本点读在受理后停在注册表读锁之前。关闭须先等三个真实结果返回。
+#[test]
+fn admitted_point_reads_finish_before_btree_close() {
+    use futures::FutureExt;
+    let root = TempRoot::new("admitted-btree-point-reads").unwrap();
+    let path = root.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        let db = build_database(&rt, &path).await?;
+        let name = Atom::from(BTREE_TABLE);
+        let write = writable_transaction(&db, "seed point reads")?;
+        write.create_table(name.clone(), table_meta(KVDBTableType::BtreeOrdTab), false).await.unwrap();
+        let key = encode_usize(9);
+        let value = encode_usize(37);
+        write.upsert(vec![TableKV::new(name.clone(), key.clone(), Some(value.clone()))]).await.unwrap();
+        write.commit_modified(write.prepare_modified().await.unwrap()).await.unwrap();
+        let expected = db.query_with_version(name.clone(), key.clone()).await.unwrap();
+        assert_eq!(expected.0.as_ref(), Some(&value));
+        let read = db.transaction(Atom::from("retained reader"), false, 0, 0).unwrap();
+        let dirty = db.transaction(Atom::from("retained dirty reader"), false, 0, 0).unwrap();
+        let file = db.table_path(&name).await.unwrap();
+        let registry = db.0.tables.write().await;
+        let row = || vec![TableKV::new(name.clone(), key.clone(), None)];
+        let mut point = Box::pin(read.query(row()));
+        let mut dirty_point = Box::pin(dirty.dirty_query(row()));
+        let mut version = Box::pin(db.query_with_version(name.clone(), key));
+        assert!(point.as_mut().now_or_never().is_none());
+        assert!(dirty_point.as_mut().now_or_never().is_none());
+        assert!(version.as_mut().now_or_never().is_none());
+        let ended = db.close(None);
+        assert!(!db.close(Some(Duration::from_millis(10))).await.unwrap());
+        assert!(matches!(redb::Database::open(&file), Err(redb::DatabaseError::DatabaseAlreadyOpen)));
+        drop(registry);
+        assert_eq!(point.await, [Some(value.clone())]);
+        assert_eq!(dirty_point.await, [Some(value)]);
+        assert_eq!(version.await.unwrap(), expected);
+        assert!(ended.await.unwrap());
+        redb::Database::open(file).unwrap().close().unwrap();
+        drop((read, dirty));
+        Ok(())
+    }).unwrap();
+}
+
+/// 已受理的 B 树整理停在注册表之前。关库须保留本次操作，整理返回后才能释放文件。
+#[test]
+fn admitted_btree_maintenance_waiting_for_registry_finishes() {
+    use futures::FutureExt;
+    let root = TempRoot::new("admitted-btree-maintenance").unwrap();
+    let path = root.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        let db = build_database(&rt, &path).await?;
+        let name = Atom::from(BTREE_TABLE);
+        let ddl = writable_transaction(&db, "maintenance tree")?;
+        ddl.create_table(name.clone(), table_meta(KVDBTableType::BtreeOrdTab), false).await.unwrap();
+        ddl.commit_modified(ddl.prepare_modified().await.unwrap()).await.unwrap();
+        let file = db.table_path(&name).await.unwrap();
+        let registry = db.0.tables.write().await;
+        let mut collecting = Box::pin(db.collect_table(&name));
+        assert!(collecting.as_mut().now_or_never().is_none());
+        let ended = db.close(None);
+        let premature = db.close(Some(Duration::from_millis(150))).await.unwrap();
+        drop(registry);
+        let result = collecting.await;
+        assert!(!premature && result.is_ok(), "整理仍在途，过早终结={premature}，整理结果={result:?}");
+        assert!(ended.await.unwrap());
+        redb::Database::open(file).unwrap().close().unwrap();
+        Ok(())
+    }).unwrap();
+}
+
+/// 真正重播一笔建表日志。在重播回调完成、结束重播之前调用关闭，须当场固定初始错误。
+#[test]
+fn close_during_replay_refuses_all_budgets_without_reserving_close() {
+    use futures::FutureExt;
+    use pi_async_transaction::{AsyncCommitLog, Transaction2Pc};
+    use crate::db::{CloseError, CloseStatus};
+    let root = TempRoot::new("close-during-replay").unwrap();
+    let path = root.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        let source = build_database(&rt, &path.join("source")).await?;
+        let ddl = writable_transaction(&source, "prepare replay input")?;
+        let name = Atom::from("restored_during_startup");
+        ddl.create_table(name.clone(), table_meta(KVDBTableType::MemOrdTab), false).await.unwrap();
+        let bytes = ddl.prepare_modified().await.unwrap();
+        ddl.commit_modified(bytes.clone()).await.unwrap();
+        let cid = ddl.get_commit_uid().unwrap();
+        drop(ddl);
+        assert!(source.close(None).await.unwrap());
+
+        let wal_path = path.join("target-wal");
+        let writer = CommitLoggerBuilder::new(rt.clone(), &wal_path).build().await.unwrap();
+        let record = writer.append(cid, bytes).await.unwrap();
+        writer.flush(record).await.unwrap();
+        assert_eq!(writer.waiting_confirm_count().await, 1);
+        drop(writer);
+        let log = CommitLoggerBuilder::new(rt.clone(), wal_path).build().await.unwrap();
+        let manager = Transaction2PcManager::new(rt.clone(), GuidGen::new(0, 9), log);
+        let mut builder = KVDBManagerBuilder::new(rt, manager, path.join("target-db"));
+        let (seen, entered) = async_channel::bounded(1);
+        let (resume, paused) = async_channel::bounded(1);
+        builder.before_replay_finish = Some((seen, paused));
+        let observe = async {
+            let db = entered.recv().await.unwrap();
+            assert!(db.is_exist(&name).await, "表须来自真实重播");
+            let waits = [None, Some(Duration::ZERO), Some(Duration::from_nanos(1)), Some(Duration::MAX)];
+            let late = waits.map(|limit| db.close(limit));
+            for limit in waits {
+                assert!(matches!(db.close(limit).now_or_never(), Some(Err(CloseError::Initializing))));
+            }
+            assert!(matches!(db.close_status(), CloseStatus::Initializing));
+            resume.send(()).await.unwrap();
+            late
+        };
+        let (started, late) = futures::join!(builder.startup(false), observe);
+        let db = started.unwrap();
+        assert!(matches!(db.close_status(), CloseStatus::Running));
+        for early in late {
+            assert!(matches!(early.now_or_never(), Some(Err(CloseError::Initializing))));
+        }
+        assert!(db.is_exist(&name).await);
+        assert!(db.close(None).await.unwrap());
+        assert!(matches!(db.close_status(), CloseStatus::Closed));
         Ok(())
     }).unwrap();
 }
@@ -639,4 +877,33 @@ impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+/// 关闭拒绝也占一次真实版本接口调用；两个终结状态下均不应计为成功或漏计。
+#[test]
+fn shutdown_rejections_count_each_version_api_failure() {
+    let root = TempRoot::new("shutdown-rejection-counts").unwrap();
+    let path = root.path().to_owned();
+    run_on_runtime(TEST_TIMEOUT, move |rt| async move {
+        let db = build_database(&rt, &path).await?;
+        let ended = writable_transaction(&db, "ended before close")?;
+        let token = ended.prepare_with_version(vec![], vec![]).await.unwrap();
+        ended.commit_with_version(token).await.unwrap();
+        let hold = db.0.close.admit().unwrap();
+        let before = db.0.key_versions.api_metrics_snapshot();
+        let waiting = db.close(None);
+        let reject = || async {
+            assert!(db.query_with_version(Atom::from(DEFAULT_DB_TABLES_META_DIR), encode_usize(1)).await.is_err());
+            assert!(ended.prepare_with_version(vec![], vec![]).await.is_err());
+            assert!(ended.commit_with_version(vec![]).await.is_err());
+        };
+        reject().await;
+        drop(hold);
+        assert!(waiting.await.unwrap());
+        reject().await;
+        assert_eq!(db.0.key_versions.api_metrics_snapshot().delta_since(before), KeyVersionApiMetricsSnapshot {
+            query_success: 0, query_failure: 2, prepare_success: 0, prepare_failure: 2, commit_success: 0, commit_failure: 2,
+        });
+        Ok(())
+    }).unwrap();
 }

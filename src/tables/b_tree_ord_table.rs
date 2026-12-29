@@ -245,7 +245,8 @@ impl<
         // 当前实现以 redb table.len() 为基线，再只补计 redb miss 的 overlay Key；它没有完整
         // 抵消 tombstone 或区分 cache-only tombstone。因此结果不是严格逻辑长度，已归档为
         // FIND-TABLE-002，待语义冻结和真实参考模型专项后再决定是否修改。
-        if let Ok(tr) = self.begin_read() {
+        let inner = self.0.inner.read();
+        if let Ok(tr) = Self::read_transaction(inner.as_ref()) {
             if let Ok(table) = tr.open_table(DEFAULT_TABLE_NAME) {
                 let mut table_len = table.len().unwrap_or(0) as usize;
                 let cache_copy = self.0.cache.lock().clone();
@@ -378,28 +379,55 @@ impl<
     C: Clone + Send + 'static,
     Log: AsyncCommitLog<C = C, Cid = Guid>,
 > BtreeOrderedTable<C, Log> {
+    #[cfg(test)]
+    pub(crate) fn held_native_writer(&self) -> redb::WriteTransaction {
+        self.0.inner.read().as_ref().unwrap().begin_write().unwrap()
+    }
+
     fn begin_read(&self) -> Result<ReadTransaction, redb::TransactionError> {
-        self.0.inner.read().as_ref().ok_or(redb::StorageError::DatabaseClosed)?.begin_read()
+        Self::read_transaction(self.0.inner.read().as_ref())
+    }
+
+    fn read_transaction(database: Option<&Database>) -> Result<ReadTransaction, redb::TransactionError> {
+        database.ok_or(redb::StorageError::DatabaseClosed)?.begin_read()
     }
 
     fn engine_close(&self) -> shutdown::Engine {
         let file = self.0.inner.clone();
         let table = self.name();
         let path = self.0.path.clone();
+        let database_id = self.0.managed.as_ref().and_then(ManagedTable::database_id).unwrap_or(0);
         let engine_id = self.0.managed.as_ref().map(|m| m.id);
         Box::new(move || {
+            let stage = "显式关闭 B 树引擎";
+            let started = shutdown::CloseStart::now();
+            let started_unix_ms = started.unix_ms;
+            // 先发布文件身份，等待原有引擎锁或原生关闭时，最近一条记录仍可定位到本表。
+            let context = format_args!("redb::Database::close stage={stage} table={table:?} path={path:?} database_id={database_id} engine_id={engine_id:?} started_unix_ms={started_unix_ms}");
+            shutdown::close_log("pi_db::redb_close", log::Level::Info, format_args!("{context} status=closing"));
             // 与读写使用同一把锁；取出所有权后再释放锁并关闭文件。
-            let database = file.write().take();
-            match database {
-                Some(db) => db.close(),
-                None => Err(DatabaseError::Storage(redb::StorageError::DatabaseClosed)),
-            }.map_err(|e| {
-                let mut failure = shutdown::failure("显式关闭 B 树引擎", e);
-                failure.table = Some(table);
-                failure.path = Some(path);
-                failure.engine_id = engine_id;
-                failure
-            })
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let database = file.write().take();
+                match database {
+                    Some(db) => db.close(),
+                    None => Err(DatabaseError::Storage(redb::StorageError::DatabaseClosed)),
+                }
+            }));
+            let elapsed_us = started.elapsed_us();
+            let mut failure = match result {
+                Ok(Ok(())) => {
+                    shutdown::close_log("pi_db::redb_close", log::Level::Info, format_args!("{context} status=closed elapsed_us={elapsed_us}"));
+                    return Ok(());
+                },
+                Ok(Err(error)) => shutdown::failure(stage, error),
+                Err(payload) => shutdown::failure(stage, shutdown::panic_error(payload)),
+            };
+            shutdown::close_log("pi_db::redb_close", log::Level::Warn, format_args!("{context} status=failed elapsed_us={elapsed_us} error={} detail={:?}",
+                failure.source, failure.source));
+            failure.table = Some(table);
+            failure.path = Some(path);
+            failure.engine_id = engine_id;
+            Err(failure)
         })
     }
 
@@ -415,7 +443,8 @@ impl<
         }
         drop(cache);
 
-        let transaction = self.begin_read().map_err(|e| {
+        let inner = self.0.inner.read();
+        let transaction = Self::read_transaction(inner.as_ref()).map_err(|e| {
             Error::new(ErrorKind::Other,
                        format!("Query b-tree ordered table with version failed, table: {:?}, key_bytes: {}, stage: begin_read, reason: {:?}",
                                self.0.name.as_str(),
@@ -501,10 +530,17 @@ impl<
                                                 enable_accelerated_repair: bool,
                                                 notifier: Option<Sender<KVDBEvent<Guid>>>) -> Option<Self>
     {
-        Self::try_new_with_owner(rt, path, name.clone(), cache_size, enable_compact, waits_limit,
+        let directory = path.as_ref();
+        Self::try_new_with_owner(rt, directory, name.clone(), cache_size, enable_compact, waits_limit,
                                  wait_timeout, enable_accelerated_repair, notifier, None).await
-            .unwrap_or_else(|e| panic!("Create b-tree ordered table failed, table: {:?}, cache_size: {:?}, enable_compact: {:?}, reason: {:?}",
-                                       name, cache_size, enable_compact, e.get_ref()))
+            .unwrap_or_else(|error| {
+                if let Some(native) = error.get_ref().and_then(|source| source.downcast_ref::<DatabaseError>()) {
+                    let cache_size = if cache_size < MIN_CACHE_SIZE { DEFAULT_CACHE_SIZE } else { cache_size };
+                    panic!("Create b-tree ordered table failed, table: {:?}, cache_size: {:?}, enable_compact: {:?}, reason: {:?}",
+                           name, cache_size, enable_compact, native);
+                }
+                panic!("Create b-tree ordered table dir failed, path: {:?}, {:?}", directory, error);
+            })
     }
 
     pub(crate) async fn try_new_with_owner<P: AsRef<Path>>(rt: MultiTaskRuntime<()>,
@@ -527,7 +563,8 @@ impl<
 
         if !path.as_ref().exists() {
             //指定的路径不存在，则线程安全的创建指定路径
-            create_dir(rt.clone(), path.as_ref().to_path_buf()).await?;
+            let directory = create_dir(rt.clone(), path.as_ref().to_path_buf());
+            shutdown::table_io(owner, &rt, directory).await?;
         }
 
         let path = path
@@ -597,7 +634,8 @@ impl<
                 if let Some(owner) = owner {
                     // 待回写的事务本身保活表；单为将来关闭文件不应保活整个表及缓存。
                     let pending = Arc::downgrade(&table.0);
-                    owner.register_table(Some(table.engine_close()), move || async move {
+                    owner.register_table(table.engine_close(), table.name(), Some(table.0.path.clone()),
+                        table.0.managed.as_ref().map(|m| m.id), move || async move {
                         if let Some(inner) = pending.upgrade() {
                             let closing = BtreeOrderedTable(inner);
                             if !closing.0.waits.lock().await.is_empty() {
@@ -1091,15 +1129,12 @@ impl<
                 // 发送 Ok 成功信号。持久化失败不调用确认器，使根 WAL 保持未确认。详见
                 // CONTRACT-CFM-001：docs/SEMANTIC_CONTRACTS.md#contract-confirm-success-only。
                 let table_copy = tr.0.table.clone();
-                // 当前实现忽略 runtime spawn 失败；该环境失效边界已归档为
-                // LIMIT-ROOT-WAL-IO-001，本轮不扩大到调度接口重构。
+                // 受管 B 树在投递前登记文件工作；独立构造的表沿用原投递失败返回值。
                 let prepared = prepared.unwrap_or_else(|| Arc::new(PreparedActions {
                     mode: expected_mode,
                     actions: XHashMap::default(),
                 }));
-                let work = table_copy.0.managed.as_ref().and_then(|m| m.owner.upgrade()).map(|db| db.track(Group::Work));
-                let failure_tid = tr.get_transaction_uid();
-                let failure_cid = tr.get_commit_uid();
+                let work = table_copy.0.managed.as_ref().and_then(ManagedTable::track_work);
                 if let Err(e) = self.0.table.0.rt.spawn(async move {
                     let _work = work;
                     let mut size = 0;
@@ -1148,11 +1183,8 @@ impl<
                         }
                     }
                 }) {
-                    let message = format!("投递已提交的表回写失败：{e}");
-                    if let Some(m) = self.0.table.0.managed.as_ref() {
-                        m.report("投递表回写", self.0.table.name(), self.0.table.path().map(Path::to_path_buf), failure_tid, failure_cid, Arc::new(e));
-                    }
-                    return Err(KVTableTrError::new_transaction_error(ErrorLevel::Fatal, message));
+                    return ManagedTable::dispatch_failed(self.0.table.0.managed.as_ref(),
+                        self.0.table.name(), self.0.table.path(), self.get_transaction_uid(), self.get_commit_uid(), e);
                 }
             }
 
@@ -1295,7 +1327,9 @@ impl<
                     // KVAction::query 没有错误通道，因此 begin_read/open_table/get 错误按当前实现
                     // 降级为 None，并把基线保留为 OverlayMissing。严格传播错误的版本协议读取
                     // 走表级 query_committed，由 query_with_version 映射为可恢复 Common 错误。
-                    let redb_value = if let Ok(trans) = tr.0.table.begin_read() {
+                    let redb_value = if let Ok(trans) = BtreeOrderedTable::<C, Log>::read_transaction(
+                        tr.0.table.0.inner.read().as_ref(),
+                    ) {
                         if let Ok(inner_table) = trans.open_table(DEFAULT_TABLE_NAME) {
                             let result = inner_table.get(&key);
                             match result {
@@ -2792,29 +2826,17 @@ impl InnerTransaction {
     ///
     /// 正常 RAII drop 也会释放 redb 读事务；显式 close 只用于需要观察关闭错误的低层路径。
     pub fn close(self) -> IOResult<()> {
-        match self {
-            InnerTransaction::OnlyRead(transaction, name) => {
-                if let Err(e) = transaction.close() {
-                    Err(Error::new(ErrorKind::Other,
-                                   format!("Rollback inner transaction failed, table: {:?}, reason: {:?}",
-                                           name.as_str(),
-                                           e)))
-                } else {
-                    Ok(())
-                }
-            },
-            InnerTransaction::WriteConflict(transaction, name) => {
-                if let Err(e) = transaction.close() {
-                    Err(Error::new(ErrorKind::Other,
-                                   format!("Rollback inner transaction failed, table: {:?}, reason: {:?}",
-                                           name.as_str(),
-                                           e)))
-                } else {
-                    Ok(())
-                }
-            },
-            _ => Ok(()),
-        }
+        let (transaction, name, mode) = match self {
+            Self::OnlyRead(transaction, name) => (transaction, name, "OnlyRead"),
+            Self::WriteConflict(transaction, name) => (transaction, name, "WriteConflict"),
+            _ => return Ok(()),
+        };
+        transaction.close().map_err(|error| {
+            shutdown::close_log("pi_db::redb_close", log::Level::Warn, format_args!(
+                "redb::ReadTransaction::close status=failed mode={mode} table={:?} error={error} detail={error:?}", name.as_str()));
+            Error::new(ErrorKind::Other, format!("Rollback inner transaction failed, table: {:?}, reason: {:?}",
+                                                 name.as_str(), error))
+        })
     }
 }
 
@@ -2852,8 +2874,9 @@ async fn collect_waits<
 
     let now = Instant::now();
     {
-        // waits guard 冻结本批 FIFO。begin_write/open_table 在 pop 之前失败时队列保持原样；
-        // 一旦 pop，后续批次级失败不原地重排，而由未确认根 WAL 承担恢复责任。
+        // waits 的守卫（guard）固定本批顺序。begin_write 或 open_table 失败时，普通回写保留队列供重试。
+        // 受管 B 树的最后一次回写遇到同一错误时取出整批，逐个记录事务和原因。
+        // 已取出批次的后续写入失败由未确认的根前导日志（WAL）提供恢复输入。
         let mut locked = table
             .0
             .waits
@@ -2878,8 +2901,12 @@ async fn collect_waits<
                             e);
 
                 if let Some(owner) = table.0.managed.as_ref().filter(|_| final_flush) {
+                    // 收尾已停止所有生产者。留下原日志与错误，队列中的事务不应再保活表。
+                    let failed = mem::take(&mut *locked);
+                    table.0.waits_size.store(0, Ordering::Relaxed);
+                    drop(locked);
                     let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
-                    for (tr, _, _) in locked.iter() {
+                    for (tr, _, _) in failed {
                         owner.report("开始 B 树表回写", table.name(), Some(table.0.path.clone()),
                                      tr.get_transaction_uid(), tr.get_commit_uid(), source.clone());
                     }
@@ -2903,8 +2930,11 @@ async fn collect_waits<
                             e);
 
                         if let Some(owner) = table.0.managed.as_ref().filter(|_| final_flush) {
+                            let failed = mem::take(&mut *locked);
+                            table.0.waits_size.store(0, Ordering::Relaxed);
+                            drop(locked);
                             let source: Arc<dyn std::error::Error + Send + Sync> = Arc::new(e);
-                            for (tr, _, _) in locked.iter() {
+                            for (tr, _, _) in failed {
                                 owner.report("打开 B 树表数据", table.name(), Some(table.0.path.clone()),
                                              tr.get_transaction_uid(), tr.get_commit_uid(), source.clone());
                             }
@@ -3200,6 +3230,98 @@ mod iterator_read_transaction_tests {
         assert_eq!(rows.get(&key).unwrap().unwrap().value().as_ref(), value.as_ref());
     }
 
+    /// 文件尚未开始写入即失败时，普通回写保留队列供重试；最后回写保留日志和身份并释放队列。
+    #[test]
+    fn test_btree_final_flush_releases_failed_batch() {
+        use pi_store::commit_logger::CommitLoggerBuilder;
+        use crate::recorded_log::{RecordedLogArchive, RecordedLogLimits, load_recorded_transaction, visit_recorded_log_locations};
+        let _clock = pi_async_rt::rt::startup_global_time_loop(1);
+        for wrong_type in [false, true] {
+            let directory = TempRoot::new();
+            let mut table = build_table(&directory);
+            let owner = CloseControl::new();
+            Arc::get_mut(&mut table.0).unwrap().managed = Some(ManagedTable::new(&owner));
+            let weak = Arc::downgrade(&table.0);
+            let name = table.name();
+            let rt = table.0.rt.clone();
+            let worker = rt.clone();
+            let log_path = directory.path().join("wal");
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.spawn(async move {
+                let logger = CommitLoggerBuilder::new(worker.clone(), log_path).build().await.unwrap();
+                owner.test_running();
+                for n in [1usize, 2] {
+                    let tr = table.transaction(Atom::from("final batch"), true, true, 5000, 5000);
+                    let tid = Guid(n as u128);
+                    let cid = Guid(100 + n as u128);
+                    tr.set_transaction_uid(tid.clone());
+                    tr.set_commit_uid(cid.clone());
+                    tr.upsert(bon_usize(n), bon_usize(n + 10)).await.unwrap();
+                    let mut bytes = tid.0.to_le_bytes().to_vec();
+                    bytes.extend(tr.prepare().await.unwrap().unwrap());
+                    let record = logger.append(cid.clone(), bytes).await.unwrap();
+                    logger.flush(record).await.unwrap();
+                    tr.commit(KVDBCommitConfirm::new(worker.clone(), logger.clone(), tid, Some(cid), 1)).await.unwrap();
+                }
+                owner.test_request();
+                owner.test_work_drained().await;
+                assert_eq!(table.0.waits.lock().await.len(), 2);
+                if wrong_type {
+                    let write = table.0.inner.read().as_ref().unwrap().begin_write().unwrap();
+                    write.delete_table(DEFAULT_TABLE_NAME).unwrap();
+                    write.open_table(TableDefinition::<u64, u64>::new("$default")).unwrap().insert(1, 17).unwrap();
+                    write.commit().unwrap();
+                } else {
+                    let file = table.0.inner.write().take().unwrap();
+                    file.close().unwrap();
+                }
+                assert!(collect_waits(&table, false).await.is_err());
+                assert_eq!(table.0.waits.lock().await.len(), 2);
+                assert!(collect_waits(&table, true).await.is_err());
+                let remaining = table.0.waits.lock().await.len();
+                let bytes = table.0.waits_size.load(Ordering::Relaxed);
+                owner.test_publish();
+                let crate::db::CloseStatus::Failed(error) = owner.status() else { panic!("应保留真实文件错误"); };
+                let causes = error.causes();
+                assert_eq!(causes.len(), 2);
+                for (cause, n) in causes.iter().zip([1u128, 2]) {
+                    assert_eq!(cause.transaction_id, Some(Guid(n)));
+                    assert_eq!(cause.commit_id, Some(Guid(100 + n)));
+                    assert_eq!(cause.path.as_deref(), table.path());
+                    if wrong_type {
+                        assert!(cause.source.downcast_ref::<redb::TableError>().is_some());
+                    } else {
+                        assert!(cause.source.downcast_ref::<redb::TransactionError>().is_some());
+                    }
+                    assert!(logger.check_point_of(Guid(100 + n)).await.is_some());
+                }
+                assert_eq!(logger.confirm_total_count(), 0);
+                assert_eq!(logger.waiting_confirm_count().await, 2);
+                drop(table);
+                tx.send((remaining, bytes, weak.upgrade().is_some())).unwrap();
+            }).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), (0, 0, false),
+                       "最后一批必须释放文件与表的所有权，并保留两笔未确认日志");
+            let archive = RecordedLogArchive { instance_id: [2; 16], root: directory.path().join("wal") };
+            let limits = RecordedLogLimits::default();
+            let mut records = BTreeMap::new();
+            for entry in fs::read_dir(&archive.root).unwrap() {
+                let file = PathBuf::from(entry.unwrap().file_name());
+                visit_recorded_log_locations(&archive, &file, limits, |location| {
+                    let record = load_recorded_transaction(&archive, &location, limits)?;
+                    assert_eq!(record.writes.len(), 1);
+                    let write = record.writes.into_iter().next().unwrap();
+                    assert_eq!(write.table, name);
+                    assert!(records.insert((record.tid, record.cid), (write.key, write.value)).is_none());
+                    Ok(())
+                }).unwrap();
+            }
+            let expected = [1usize, 2].map(|n| ((n as u128, 100 + n as u128),
+                (bon_usize(n).as_ref().to_vec(), Some(bon_usize(n + 10).as_ref().to_vec()))));
+            assert_eq!(records, expected.into_iter().collect());
+        }
+    }
+
     fn assert_read_transaction_active(table: &TestTable, label: &str) {
         let error = match table.0.inner.write().as_mut().unwrap().compact(CompactionMode::Balanced) {
             Ok(_) => panic!("{label}: compact unexpectedly ignored active read"),
@@ -3211,19 +3333,90 @@ mod iterator_read_transaction_tests {
         );
     }
 
+    /// 独立构造器保留目录和原始系统错误，受管构造器仍能通过结果传播同一错误。
+    #[test]
+    fn standalone_open_directory_error_retains_path_and_os_error() {
+        use futures::FutureExt;
+        let root = TempRoot::new();
+        let parent = root.0.join("ordinary-file");
+        fs::write(&parent, b"occupied").unwrap();
+        let bad_directory = parent.join("subdirectory");
+        let native = fs::create_dir_all(&bad_directory).unwrap_err();
+        let rt = MultiTaskRuntimeBuilder::default().init_worker_size(1).build();
+        let worker = rt.clone();
+        let (send, received) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let open = TestTable::new(worker, bad_directory.clone(), Atom::from("diagnostic-table"), 0,
+                false, 1024, 60000, false, None);
+            let payload = std::panic::AssertUnwindSafe(open).catch_unwind().await.err().expect("目录错误");
+            let message = shutdown::panic_error(payload).to_string();
+            send.send((message, bad_directory)).unwrap();
+        }).unwrap();
+        let (message, path) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(message.contains(&format!("{path:?}")) && message.contains(&format!("{native:?}")), "{message}");
+    }
+
     /// 在引擎返回边界保留两个原生写事务，取得真实关闭错误，并验证夹在中间的文件也已关闭。
     #[test]
     fn test_engine_close_checks_every_instance_and_preserves_native_errors() {
+        // 日志门面（log facade）是进程全局的，本案例独占子进程，不改变其它测试的过滤级别。
+        const CHILD: &str = "PI_DB_TEST_REDB_CLOSE_WARN";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tables::b_tree_ord_table::iterator_read_transaction_tests::test_engine_close_checks_every_instance_and_preserves_native_errors"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        struct Capture(std::sync::mpsc::Sender<(log::Level, String)>);
+        impl log::Log for Capture {
+            fn enabled(&self, meta: &log::Metadata<'_>) -> bool { meta.target() == "pi_db::redb_close" }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    self.0.send((record.level(), record.args().to_string())).unwrap();
+                }
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+        let (send, records) = std::sync::mpsc::channel();
+        log::set_logger(CAPTURE.get_or_init(|| Capture(send))).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
         let control = CloseControl::new();
         let roots = [TempRoot::new(), TempRoot::new(), TempRoot::new()];
         let mut tables = roots.each_ref().map(build_table);
         for table in &mut tables { Arc::get_mut(&mut table.0).unwrap().managed = Some(ManagedTable::new(&control)); }
-        let active = |table: &TestTable| table.0.inner.read().as_ref().unwrap().begin_write().unwrap();
-        let a = active(&tables[0]);
-        let b = active(&tables[2]);
-        control.running(); control.begin(None);
-        control.close_engines(tables.iter().map(|table| table.engine_close()).collect());
-        control.publish();
+        seed_redb(&tables[1], &[(bon_usize(7), bon_usize(19))]);
+        for mode in ["OnlyRead", "WriteConflict"] {
+            let transaction = tables[1].begin_read().unwrap();
+            let opened = transaction.open_table(DEFAULT_TABLE_NAME).unwrap();
+            let table = tables[1].name();
+            let snapshot = if mode == "OnlyRead" { InnerTransaction::OnlyRead(transaction, table.clone()) }
+                else { InnerTransaction::WriteConflict(transaction, table.clone()) };
+            let error = snapshot.close().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Other);
+            assert_eq!(error.to_string(), format!("Rollback inner transaction failed, table: {:?}, reason: ReadTransactionStillInUse(ReadTransaction)", table.as_str()));
+            drop(opened);
+            let (level, warning) = records.try_recv().expect("每个读快照关闭错误须立即给出警告");
+            assert_eq!(level, log::Level::Warn);
+            assert!(["redb::ReadTransaction::close", mode, table.as_str(), "ReadTransactionStillInUse"].iter()
+                .all(|field| warning.contains(field)), "{warning}");
+        }
+        let a = tables[0].held_native_writer();
+        let b = tables[2].held_native_writer();
+        control.test_running(); control.test_request();
+        let hold = tables[0].0.inner.read();
+        let files = tables.iter().map(|table| table.engine_close()).collect();
+        let first = thread::scope(|scope| {
+            let control = control.clone();
+            let finish = scope.spawn(move || control.test_close_engines(files));
+            let first = records.recv_timeout(Duration::from_secs(3)).expect("等待引擎写锁时就须看见开始记录");
+            assert!(records.try_recv().is_err());
+            drop(hold);
+            finish.join().unwrap();
+            first
+        });
+        control.test_publish();
         let crate::db::CloseStatus::Failed(error) = control.status() else { panic!("两项原生关闭失败必须汇总"); };
         assert_eq!(error.causes().len(), 2);
         for (cause, index) in error.causes().iter().zip([0, 2]) {
@@ -3231,6 +3424,34 @@ mod iterator_read_transaction_tests {
             assert_eq!(cause.path.as_deref(), tables[index].path());
             assert_eq!(cause.engine_id, tables[index].0.managed.as_ref().map(|m| m.id));
             assert!(matches!(cause.source.downcast_ref::<DatabaseError>(), Some(DatabaseError::TransactionInProgress)));
+        }
+        let rows: Vec<_> = std::iter::once(first).chain(records.try_iter()).collect();
+        assert_eq!(rows.len(), 6, "每个文件一条开始和一条结果");
+        for (index, pair) in rows.chunks_exact(2).enumerate() {
+            let table = &tables[index];
+            let error = error.causes().iter().find(|cause| cause.path.as_deref() == table.path());
+            let started = pair[0].1.split_whitespace().find(|part| part.starts_with("started_unix_ms=")).unwrap();
+            started["started_unix_ms=".len()..].parse::<i128>().unwrap();
+            assert_eq!(pair[0].0, log::Level::Info);
+            assert!(pair[0].1.contains("status=closing"));
+            for (_, message) in pair {
+                for field in ["redb::Database::close".to_owned(), "显式关闭 B 树引擎".to_owned(),
+                    table.name().as_str().to_owned(), format!("{:?}", table.0.path), started.to_owned(),
+                    format!("engine_id={:?}", table.0.managed.as_ref().map(|m| m.id))] {
+                    assert!(message.contains(&field), "缺少 {field:?}，实际日志为 {message:?}");
+                }
+            }
+            let elapsed = pair[1].1.split_whitespace().find_map(|part| part.strip_prefix("elapsed_us=")).unwrap();
+            elapsed.parse::<u128>().unwrap();
+            if let Some(cause) = error {
+                assert_eq!(pair[1].0, log::Level::Warn);
+                for field in ["status=failed", "TransactionInProgress", cause.source.to_string().as_str()] {
+                    assert!(pair[1].1.contains(field), "{}", pair[1].1);
+                }
+            } else {
+                assert_eq!(pair[1].0, log::Level::Info);
+                assert!(pair[1].1.contains("status=closed"));
+            }
         }
         assert_ne!(error.causes()[0].engine_id, error.causes()[1].engine_id);
         Database::open(&tables[1].0.path).unwrap().close().unwrap();
@@ -4044,6 +4265,9 @@ mod iterator_read_transaction_tests {
             last: AtomicU64,
             fail_at: AtomicU64,
             failures: AtomicUsize,
+            engine: std::sync::Weak<RwLock<Option<Database>>>,
+            protected_reads: AtomicUsize,
+            unprotected_reads: AtomicUsize,
         }
 
         #[derive(Debug)]
@@ -4058,6 +4282,13 @@ mod iterator_read_transaction_tests {
             }
 
             fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+                if let Some(engine) = self.reads.engine.upgrade() {
+                    if engine.try_write().is_some() {
+                        self.reads.unprotected_reads.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.reads.protected_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.reads.last.store(offset, Ordering::Relaxed);
                 if self.reads.fail_at.load(Ordering::Relaxed) == offset {
                     self.reads.failures.fetch_add(1, Ordering::Relaxed);
@@ -4082,10 +4313,18 @@ mod iterator_read_transaction_tests {
         /// 从独立文件副本打开冷缓存（cold cache），以观测既有表路径的物理读取次数。
         /// 测试控制器只在指定偏移报告读取错误，由生产代码处理范围读取（range scan）。
         fn open_range_test_file(path: &Path) -> (Database, Arc<PageReads>) {
+            open_observed_file(path, std::sync::Weak::new())
+        }
+
+        fn open_observed_file(path: &Path, engine: std::sync::Weak<RwLock<Option<Database>>>)
+            -> (Database, Arc<PageReads>) {
             let reads = Arc::new(PageReads {
                 last: AtomicU64::new(NO_PAGE),
                 fail_at: AtomicU64::new(NO_PAGE),
                 failures: AtomicUsize::new(0),
+                engine,
+                protected_reads: AtomicUsize::new(0),
+                unprotected_reads: AtomicUsize::new(0),
             });
             let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
             let database = TableBuilder::new()
@@ -4093,6 +4332,43 @@ mod iterator_read_transaction_tests {
                 .create_with_backend(RangeTestFile { file, reads: reads.clone() })
                 .expect("open the isolated Btree file with a cold cache");
             (database, reads)
+        }
+
+        /// 在真实冷文件的读取回调中尝试独占引擎；点读和条数统计应持续持有共享读保护。
+        #[test]
+        fn point_query_and_len_hold_engine_guard_through_file_reads() {
+            let root = TempRoot::new();
+            let table = build_table(&root);
+            let entries: Vec<_> = (1..=32).map(|n| (bon_usize(n), bon_usize(n + 20))).collect();
+            seed_redb(&table, &entries);
+            for operation in ["versioned", "query", "dirty_query", "len"] {
+                let file = table.0.inner.write().take().unwrap();
+                file.close().unwrap();
+                let (file, probe) = open_observed_file(&table.0.path, Arc::downgrade(&table.0.inner));
+                *table.0.inner.write() = Some(file);
+                assert!(table.0.inner.try_write().is_some());
+                probe.protected_reads.store(0, Ordering::Relaxed);
+                probe.unprotected_reads.store(0, Ordering::Relaxed);
+                match operation {
+                    "len" => {
+                        let _ = table.0.cache.lock().upsert(bon_usize(200), Some(bon_usize(202)), false);
+                        assert_eq!(table.len(), entries.len() + 1);
+                    }
+                    "versioned" => assert_binary(table.query_committed(&entries[12].0).unwrap(),
+                                                 Some(&entries[12].1), operation),
+                    _ => {
+                        let tr = table.transaction(Atom::from("point read guard"), false, false, 500, 600);
+                        let read = if operation == "query" { tr.query(entries[12].0.clone()) }
+                                   else { tr.dirty_query(entries[12].0.clone()) };
+                        assert_binary(read.now_or_never().unwrap(), Some(&entries[12].1), operation);
+                    }
+                }
+                let held = probe.protected_reads.load(Ordering::Relaxed);
+                let free = probe.unprotected_reads.load(Ordering::Relaxed);
+                assert!(held + free > 0, "本次调用须确有物理文件读取");
+                assert_eq!(free, 0, "文件读取结束前不应允许整理取得写锁，操作={operation}");
+                assert!(table.0.inner.try_write().is_some());
+            }
         }
 
         /// REDB-5-RANGE-FAULT。两端任一页读取失败时，两个方向的流（stream）均不产出。
