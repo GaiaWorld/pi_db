@@ -1,0 +1,19 @@
+[package]
+name = "redb_upgrade"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4.5", features = ["derive"] }
+redb = "5.0"
+redb_v2 = { package = "redb", version = "2.6" }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"

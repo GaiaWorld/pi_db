@@ -37,7 +37,8 @@ redb 5 的 `Key` 和 `Value`。键使用合法的 BON 编码，按 BON 值比较
 
 启动的 `IOResult` 当前只覆盖明确传播的 TTL 配置、目录创建、表名校验、部分批量装配及根 WAL
 repair 错误，并不覆盖全部失败。Meta/持久表构造和受信元数据 decoder 仍有 panic 分支；异步
-批量开表的任务异常或投递失败会通过启动错误返回。失败前创建的目录或文件可能保留。普通文件
+批量加载中的表任务 panic 或 runtime 拒绝任务时，共享完成值可能不再推进，startup future
+可能持续等待。失败前创建的目录、文件、表对象或 collector 也不会自动 rollback。普通文件
 阻断数据库目录的 Linux 真实专项已证明目录错误保留 `NotADirectory`，且不会调用 listener、
 创建事务或写根 WAL；损坏 Meta/redb 的 panic/挂起策略仍分别由 `FIND-CODEC-001` 和
 `FIND-CTOR-001` 管理，当前不是最终或最佳错误模型，不能把现状 panic/挂起当作稳定 API 契约。
@@ -141,49 +142,28 @@ sanitizer 或基准。未来下游准备启用该表时，必须先重新冻结 
 
 <a id="manager-soft-close-boundary"></a>
 
-### 如何安全关闭一个数据库实例（database instance）
+### Manager 软关闭边界
 
-`db.close(None)` 在调用时就停止接纳新工作，返回可独立等待的对象（future）。即使丢弃它，
-关闭也会继续。所有副本等待同一轮。先保存后续要用的文件路径，完成业务读写和预提交，再发起关闭。
-如果手里还有已登记的持久化 B 树写事务，可以在等待关闭前提交已有的预提交结果，或按原事务协议回滚。
+`KVDBManager::close()` 当前是立即返回的软关闭标记，不是 graceful shutdown。它会阻止后续
+`transaction()` 创建新根，但不会取消 close 前已经创建的根，也不会阻断已经 Prepared 的普通/
+版本提交或可恢复失败事务的 rollback；需要根 WAL 的既有提交仍沿原链确认。最后一个活跃事务
+结束后状态不会自动从 Closing 推进 Closed，需再次调用 `close()`。
 
-```rust
-let prepared = writer.prepare_modified().await?;
-let closed = db.close(None);
-writer.commit_modified(prepared).await?; // writer 已对本实例的持久化 B 树执行写操作
-assert!(closed.await?);
-```
+该方法不等待 collector/listener 退出、文件句柄释放、所有异步数据持久化或根 WAL 确认，
+因此返回不代表数据库已经可以安全地在同一路径重建。`tests/manager_contract.rs` 使用真实
+runtime、事务管理器、CommitLogger、Memory 表和文件系统验证上述当前行为，并同时检查最终值、
+版本回执、事务计数、根 WAL append 以及确认完成数/等待数的严格守恒；它不要求 `close()`
+返回时其它既有异步确认已经完成。并发创建与 close 的线性化、关闭后 maintenance/listener 行为
+及完整资源释放仍不属于现有保证。完整调用链、状态边界和验收矩阵见
+`docs/MANAGER_SOFT_CLOSE_ACCEPTANCE.md`；本轮只读审计发现但尚未动态确认的 listener、路径与
+maintenance 后续项见 `docs/MANAGER_AUDIT_FOLLOWUPS.md`。
 
-| 调用结果 | 含义 |
-| --- | --- |
-| `Ok(true)` | 已登记的持久化 B 树写事务已结束，已受理的 B 树操作和最后一批回写已完成，每个 B 树文件均已显式关闭。 |
-| `Ok(false)` | 只有本次等待到期。可再次等待或用 `close_status()` 同步查看。 |
-| `Err(CloseError::Initializing)` | 这次调用早于启动完成，没有发起关闭。即使稍后才等待，仍是这次错误。 |
-| `Err(CloseError::Failed(_))` | 本轮结束，但至少一项失败或无法确认结果。通过 `causes()` 读取每项原因，保留相关文件和日志。重复调用返回同一份结果。 |
-
-`None` 等到终态（terminal state），`Some(Duration::ZERO)` 在调用点看一次；其它时长从调用点起算，
-按终态（terminal state）实际发布时刻裁决。正时长需要运行时（runtime）启用并持续驱动定时器（timer）。
-同步回调（callback）可发起关闭，把等待交给别处。仍有在途 B 树工作时，实例保持 `Closing`。
-本库不停止共享运行时（runtime）、外部日志器（logger）或宿主的采集任务。
-
-从 `Closing` 起，建表、表读写、元信息查询、新预提交和维护操作都立即拒绝，包括通过旧事务发起的调用。
-有错误通道的接口区分正在关闭、关闭成功和关闭失败。其它接口保留原签名，按类型返回 `None`、`false`、
-零、空列表、空路径或与输入等长的逐键 `None`。已取得的键流和值流在下一次读取时终止，已交付的前缀仍有效。
-已受理的 B 树点读会交付结果，包括尚在等待表注册表或引擎读锁的点读。空闲读事务、已经返回的流、
-非持久化事务及仅操作其它表的事务均不保活文件。已登记的持久化 B 树写事务无人完成时，实例保持
-`Closing`，限时等待可返回 `Ok(false)`。对已登记根的非空普通提交，事务自己的根前导日志（WAL）
-追加并刷新成功后取得落盘凭据。事务结束后，关闭执行者写清 B 树并逐一关闭文件。
-其它表的回写、文件切换、外部日志器的最终确认和事件交付均按各自原有流程推进，均不参与关闭结果。
-
-宿主提供的日志接收器（`log::Log`）须快速返回。慢磁盘或网络输出由宿主在回调之外处理。
-宿主启用 `pi_db::close=info` 可收到每个实例一条开始记录和一条最终记录。成功用信息（info）级别，
-失败用警告（warn）级别并包含各项原因。通过 `database_id`、数据库目录和开始时间区分并行实例及同路径重开。
-重复等待、等待到期和初始化中的关闭拒绝都不会生成另一对起止记录。
-
-宿主启用 `pi_db::redb_close=info` 后，每个 B 树文件开始关闭会记录 `status=closing`，成功记录
-`status=closed`，失败发出警告（warn）并记录 `status=failed` 和原始原因。按 `database_id`、文件路径和
-`engine_id` 配对，使用 `started_unix_ms` 查看开始时间，使用 `elapsed_us` 查看包括取得引擎所有权在内的耗时。
-只有开始记录时，该文件还没有对应的结束记录。读快照关闭错误另以 `redb::ReadTransaction::close` 标明表名和快照类型。
+Manager 的路径和表查询 API 不参与事务，也不读取软关闭状态：路径 getter 返回构建时词法
+路径，逐表查询在当前 registry 中查找，未注册的空名、超限名和已删表按缺表返回；
+Closing/Closed 后只要句柄仍存活就可继续查询。删表在动作阶段已经移除 registry，提交负责
+Meta tombstone 的根 WAL 闭环，但不会删除旧物理目录；多次查询之间不构成共同快照。当前精确
+矩阵、锁边界、统计限制和真实验收见 `docs/MANAGER_QUERY_PATH_ACCEPTANCE.md`。这不是路径
+containment、删表 rollback 或 graceful shutdown 保证。
 
 `startup_with_listener` 使用无界事件通道和单个长期 runtime 任务串行调用同步回调。持续有事件
 时每批最多 3072 项并在满批后立即交付；不足上限时会等待最多五轮 10ms 空闲窗口再交付，因此
@@ -567,7 +547,7 @@ OpenTelemetry 标准语义使用 no-op Meter，但 tracing loop 仍会正常运�
    一个 ID、一个活动采样来源；不是每个名称各采一次。表、事务和内部 clone 不逐次登记。
 2. **共享核心的最终注销由生命周期责任方统一协调。** 幂等登记和追加名称都不是引用计数
    登记，不产生各组件独立的注销权；`unregister_runtime_metrics(id)` 会撤销该核心的全部
-   名称。组件退出、初始化失败、对象 Drop 或数据库调用 `close(None)` 时，不能擅自注销仍被其它
+   名称。组件退出、初始化失败、对象 Drop 或数据库软 `close()` 时，不能擅自注销仍被其它
    组件使用的核心。具体 ID 保存、失败清理及交接方式必须先对齐，不能按“登记成功，所以
    本组件可以独自注销”处理。最终按既有流程停止新采集轮和重登记、注销、等待旧轮返回并
    让已投递采样实际收尾，再按原流程关闭；注销本身不是取消、排空或关闭回执。
@@ -588,7 +568,7 @@ OpenTelemetry 标准语义使用 no-op Meter，但 tracing loop 仍会正常运�
 ## 表级整理边界
 
 `KVDBManager::ready_collect_table` 和 `collect_table` 是表存储维护入口，不属于事务 2PC，也不会
-追加根 WAL。仅在数据库仍接纳整理时，缺表静默成功；Memory 的两个阶段都是 no-op；Meta/LogOrdered 的 ready 阶段
+追加根 WAL。缺表当前静默成功；Memory 的两个阶段都是 no-op；Meta/LogOrdered 的 ready 阶段
 会 split 各自表日志，collect 阶段会整理只读日志；Btree 的 ready 阶段为 no-op，collect 阶段
 执行 redb 立即持久化提交和均衡整理（balanced compaction）。Btree 整理最多尝试三次，任意一次成功立即返回，
 只有前两次失败各同步等待一秒，第三次失败返回可恢复的 `Normal` 错误。LogWrite 当前不允许
@@ -661,7 +641,7 @@ TTL、冲突、WAL 解码、恢复、最终数据、版本回执、正确 ABI TS
 静态 E2 暂挂，不因本轮收口而变成生产可用能力。
 
 “主线验收完成”只表示所有公开组均已分类、支持域已有严格证据、禁止/暂挂/非目标域已有稳定
-说明。安全关闭（graceful shutdown）的范围见上方专节；该历史验收不表示损坏输入、路径 containment、统一 dirty 隔离、
+说明，不表示损坏输入、路径 containment、graceful shutdown、collector Join、统一 dirty 隔离、
 真实 Key 锁、事件标签和 DDL 完整 rollback 原子性已经实现。完整逐项矩阵、测试入口、性能与
 sanitizer 适用范围及保留问题见 `docs/PUBLIC_API_MAINLINE_ACCEPTANCE.md`；旧 `tests/test.rs`
 永远不进入新回归入口。
